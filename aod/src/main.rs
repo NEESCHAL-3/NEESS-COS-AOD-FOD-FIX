@@ -1,6 +1,4 @@
 mod power_state;
-mod panel_writes;
-static PANEL_WRITES: panel_writes::PanelWrites = panel_writes::PanelWrites::new();
 use power_state::{parse_power_state, PowerState};
 
 use std::{
@@ -28,10 +26,10 @@ const AOD_BL: u32 = 28;
 const FP_BL: u32 = 100;
 
 const PUBLIC_KEY: [u8; 32] = [
-    0x5d, 0xab, 0x9c, 0x2a, 0x58, 0xf1, 0x09, 0x29,
-    0xdc, 0x02, 0x2a, 0x42, 0xee, 0xbe, 0xac, 0xdd,
-    0x4b, 0x7d, 0xd8, 0xbe, 0xaf, 0xc1, 0x2a, 0x25,
-    0xc8, 0x90, 0x51, 0x5d, 0xf9, 0xaf, 0xa3, 0x29,
+    0x2d,0xef,0x5c,0x61,0x16,0x0a,0xb2,0x39,
+    0x53,0xb5,0x17,0xc7,0x02,0x95,0xe5,0x2e,
+    0x3f,0x34,0xe3,0x5f,0x2d,0x77,0x52,0x8a,
+    0x4c,0xd3,0xe4,0x12,0x97,0x90,0x50,0xc0,
 ];
 
 fn klog(msg: &str) {
@@ -169,25 +167,21 @@ fn settings_put_async(name: &'static str, value: &'static str) {
 }
 
 
-fn commit_backlight(value: u32) {
+fn write_backlight(value: u32) {
+    if read_backlight() == Some(value) {
+        return;
+    }
+    // Logcat may deliver an old icon-hide event after fingerprint unlock.
+    // Unknown or interactive power states never grant AOD panel ownership.
+    if !read_power_state().permits_panel_override() {
+        klog("Panel override skipped: display is interactive or state is unavailable");
+        return;
+    }
     if let Ok(mut f) = OpenOptions::new().write(true).open(BL) {
         if let Err(error) = write!(f, "{value}") {
             klog(&format!("Panel override failed: {error}"));
         }
     }
-}
-
-fn write_backlight(value: u32) {
-    let ticket = PANEL_WRITES.invalidate();
-    PANEL_WRITES.apply(ticket, || {
-        if read_backlight() == Some(value) { return false; }
-        // A wake arriving during this query invalidates the result before writing.
-        if !read_power_state().permits_panel_override() {
-            klog("Panel override skipped: display is interactive or state is unavailable");
-            return false;
-        }
-        true
-    }, || commit_backlight(value));
 }
 
 fn read_backlight() -> Option<u32> {
@@ -198,13 +192,15 @@ fn read_backlight() -> Option<u32> {
         .ok()
 }
 
-fn ensure_aod_backlight(ticket: u64) {
-    PANEL_WRITES.apply(ticket, || {
-        read_backlight() == Some(0) && read_power_state().permits_panel_override()
-    }, || {
-        commit_backlight(AOD_BL);
-        klog("AOD backlight recovery requested");
-    });
+fn ensure_aod_backlight() {
+    // write_backlight performs the fresh power-state guard. Avoid a second
+    // dumpsys round trip before the same guarded write.
+    if read_backlight() == Some(0) {
+        write_backlight(AOD_BL);
+        thread::sleep(Duration::from_millis(20));
+        let after = read_backlight().unwrap_or(9999);
+        klog(&format!("AOD backlight 0 -> {after}"));
+    }
 }
 
 fn read_power_state() -> PowerState {
@@ -361,7 +357,6 @@ fn main() {
             if (line.contains("setScreenState changed:") && line.contains("->ON"))
                 || line.contains("Waking up from")
             {
-                PANEL_WRITES.invalidate();
                 fp_panel_allowed = false;
                 pending_energy_hide = false;
                 tap_clock_active = false;
@@ -386,10 +381,9 @@ fn main() {
                 && line.contains("->DOZE")
                 && !fp_only_phase
             {
-                let ticket = PANEL_WRITES.current();
-                thread::spawn(move || {
+                thread::spawn(|| {
                     thread::sleep(Duration::from_millis(150));
-                    ensure_aod_backlight(ticket);
+                    ensure_aod_backlight();
                 });
             }
 
