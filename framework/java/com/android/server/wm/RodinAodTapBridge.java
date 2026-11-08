@@ -187,11 +187,15 @@ public final class RodinAodTapBridge {
             // The power-saving daemon hides clock content without changing the
             // user's AOD preference. Restore that content on a physical tap,
             // but never enable the AOD master switch or override its schedule.
-            if (setting("Setting_AodEnable",0)==1 && scheduleAllowsNow()
-                    && setting("Setting_AodSwitchEnable",0)==0) {
-                Settings.Secure.putInt(sContext.getContentResolver(),"Setting_AodSwitchEnable",1);
-                Log.i(TAG,"AOD clock content restored for hardware tap");
-            }
+            if (setting("rodin_aod_energy_hidden",0)==1
+                    && setting("Setting_AodSwitchEnable",0)==0
+                    && scheduleAllowsNow()) {
+            Settings.Secure.putInt(sContext.getContentResolver(),"Setting_AodSwitchEnable",1);
+            Settings.Secure.putInt(sContext.getContentResolver(),"rodin_aod_energy_hidden",0);
+            Log.i(TAG,"AOD clock content restored for hardware tap (daemon energy-saving hide)");
+        } else if (setting("Setting_AodSwitchEnable",0)==0) {
+            Log.i(TAG,"AOD is disabled by user; deliver fingerprint hint only");
+        }
             Object policy=policy();
             Field lock=policy.getClass().getDeclaredField("mLock");
             lock.setAccessible(true);

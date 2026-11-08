@@ -5,8 +5,9 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
     process::{Command, Stdio},
+    sync::{atomic::{AtomicU32, AtomicU64, Ordering}, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -24,6 +25,14 @@ const BL: &str = "/sys/devices/virtual/mi_display/disp_feature/disp-DSI-0/backli
 
 const AOD_BL: u32 = 28;
 const FP_BL: u32 = 100;
+
+static PANEL_WRITE_GENERATION: AtomicU64 = AtomicU64::new(0);
+static PANEL_WRITE_MUTEX: Mutex<()> = Mutex::new(());
+// Keep the last framework-owned brightness while the display is interactive.
+// Screen-off AOD/FOD writes are temporary and must not become the next screen-ON level.
+const NO_PANEL_OVERRIDE: u32 = u32::MAX;
+static LAST_FRAMEWORK_BACKLIGHT: AtomicU32 = AtomicU32::new(0);
+static LAST_PANEL_OVERRIDE: AtomicU32 = AtomicU32::new(NO_PANEL_OVERRIDE);
 
 const PUBLIC_KEY: [u8; 32] = [
     0x2d,0xef,0x5c,0x61,0x16,0x0a,0xb2,0x39,
@@ -167,21 +176,8 @@ fn settings_put_async(name: &'static str, value: &'static str) {
 }
 
 
-fn write_backlight(value: u32) {
-    if read_backlight() == Some(value) {
-        return;
-    }
-    // Logcat may deliver an old icon-hide event after fingerprint unlock.
-    // Unknown or interactive power states never grant AOD panel ownership.
-    if !read_power_state().permits_panel_override() {
-        klog("Panel override skipped: display is interactive or state is unavailable");
-        return;
-    }
-    if let Ok(mut f) = OpenOptions::new().write(true).open(BL) {
-        if let Err(error) = write!(f, "{value}") {
-            klog(&format!("Panel override failed: {error}"));
-        }
-    }
+fn invalidate_panel_writes() -> u64 {
+    PANEL_WRITE_GENERATION.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
 }
 
 fn read_backlight() -> Option<u32> {
@@ -192,15 +188,154 @@ fn read_backlight() -> Option<u32> {
         .ok()
 }
 
-fn ensure_aod_backlight() {
-    // write_backlight performs the fresh power-state guard. Avoid a second
-    // dumpsys round trip before the same guarded write.
-    if read_backlight() == Some(0) {
-        write_backlight(AOD_BL);
-        thread::sleep(Duration::from_millis(20));
-        let after = read_backlight().unwrap_or(9999);
-        klog(&format!("AOD backlight 0 -> {after}"));
+fn remember_framework_backlight() {
+    // Never sample our own AOD/FOD override as the normal screen brightness.
+    if LAST_PANEL_OVERRIDE.load(Ordering::Acquire) != NO_PANEL_OVERRIDE {
+        return;
     }
+    if let Some(value) = read_backlight() {
+        if value > 0 {
+            LAST_FRAMEWORK_BACKLIGHT.store(value, Ordering::Release);
+        }
+    }
+}
+
+fn should_restore_panel_backlight(
+    current: Option<u32>,
+    override_value: u32,
+    saved_framework_value: u32,
+) -> bool {
+    override_value != NO_PANEL_OVERRIDE
+        && current == Some(override_value)
+        && saved_framework_value > 0
+}
+
+fn restore_framework_backlight(ticket: u64) {
+    let _writer = PANEL_WRITE_MUTEX.lock().unwrap_or_else(|error| error.into_inner());
+    if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket {
+        return;
+    }
+    // Wait briefly for PowerManager/DPC to finish the wake transition. A quick
+    // second sleep invalidates this ticket and aborts the restore immediately.
+    let mut awake = false;
+    for _ in 0..10 {
+        if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket {
+            return;
+        }
+        if matches!(read_power_state(), PowerState::Awake) {
+            awake = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    if !awake {
+        klog("Wake brightness restore skipped: PowerManager did not report Awake");
+        return;
+    }
+
+    let override_value = LAST_PANEL_OVERRIDE.load(Ordering::Acquire);
+    if override_value == NO_PANEL_OVERRIDE {
+        return;
+    }
+    let current = read_backlight();
+    let saved = LAST_FRAMEWORK_BACKLIGHT.load(Ordering::Acquire);
+
+    if !should_restore_panel_backlight(current, override_value, saved) {
+        // If ColorOS/HWC already changed the node, trust the framework and do
+        // not overwrite its newer brightness decision.
+        if let Some(value) = current {
+            if value > 0 && value != override_value {
+                LAST_FRAMEWORK_BACKLIGHT.store(value, Ordering::Release);
+            }
+        }
+        LAST_PANEL_OVERRIDE.store(NO_PANEL_OVERRIDE, Ordering::Release);
+        klog("Wake brightness restore skipped: framework already changed panel backlight or no baseline was saved");
+        return;
+    }
+
+    if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket {
+        return;
+    }
+    match OpenOptions::new().write(true).open(BL) {
+        Ok(mut file) => match write!(file, "{saved}") {
+            Ok(()) => {
+                LAST_PANEL_OVERRIDE.store(NO_PANEL_OVERRIDE, Ordering::Release);
+                klog(&format!("SCREEN ON -> restored framework backlight={saved} after temporary AOD/FOD override={override_value}"));
+            }
+            Err(error) => klog(&format!("Wake brightness restore failed: {error}")),
+        },
+        Err(error) => klog(&format!("Wake brightness restore open failed: {error}")),
+    }
+}
+
+fn apply_panel_backlight_with_state(
+    ticket: u64,
+    value: u32,
+    only_if_zero: bool,
+    power_state: PowerState,
+) -> bool {
+    let _writer = PANEL_WRITE_MUTEX.lock().unwrap_or_else(|error| error.into_inner());
+    if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket {
+        return false;
+    }
+    if only_if_zero && read_backlight() != Some(0) {
+        return false;
+    }
+    if !power_state.permits_panel_override() {
+        klog("Panel override skipped: display is interactive or state is unavailable");
+        return false;
+    }
+    // A wake arriving during the power-state check invalidates this temporary write.
+    if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket {
+        klog("Panel override cancelled: newer display request arrived during power query");
+        return false;
+    }
+
+    let applied = if read_backlight() == Some(value) {
+        true
+    } else {
+        match OpenOptions::new().write(true).open(BL) {
+            Ok(mut file) => match write!(file, "{value}") {
+                Ok(()) => {
+                    klog(&format!("Panel override committed value={value}"));
+                    true
+                }
+                Err(error) => {
+                    klog(&format!("Panel override failed: {error}"));
+                    false
+                }
+            },
+            Err(error) => {
+                klog(&format!("Panel override open failed: {error}"));
+                false
+            }
+        }
+    };
+    if applied {
+        LAST_PANEL_OVERRIDE.store(value, Ordering::Release);
+    }
+    applied
+}
+
+fn apply_panel_backlight(ticket: u64, value: u32, only_if_zero: bool) -> bool {
+    let power_state = read_power_state();
+    apply_panel_backlight_with_state(ticket, value, only_if_zero, power_state)
+}
+
+fn write_backlight(value: u32) {
+    // Read power once. A late icon callback while awake must not invalidate
+    // a pending framework-brightness restore or claim the interactive panel.
+    let power_state = read_power_state();
+    if !power_state.permits_panel_override() {
+        klog("Panel override request ignored: display is interactive or state is unavailable");
+        return;
+    }
+    let ticket = invalidate_panel_writes();
+    let _ = apply_panel_backlight_with_state(ticket, value, false, power_state);
+}
+
+fn ensure_aod_backlight(ticket: u64) {
+    let _ = apply_panel_backlight(ticket, AOD_BL, true);
 }
 
 fn read_power_state() -> PowerState {
@@ -316,6 +451,12 @@ fn main() {
         thread::sleep(Duration::from_millis(500));
     }
 
+    let mut display_awake = matches!(read_power_state(), PowerState::Awake);
+    if display_awake {
+        remember_framework_backlight();
+    }
+    let mut last_brightness_sample = Instant::now();
+
     let aod_enabled = is_aod_master_enabled();
     klog("started AOD=28 FP=100 (ready)");
 
@@ -354,9 +495,36 @@ fn main() {
                 Err(_) => continue,
             };
 
+            // Sample the real panel node at a low rate while Android owns it.
+            // This keeps manual and automatic brightness changes without polling dumpsys.
+            if display_awake
+                && last_brightness_sample.elapsed() >= Duration::from_millis(250)
+            {
+                remember_framework_backlight();
+                last_brightness_sample = Instant::now();
+            }
+
+            if line.contains("PowerManagerService: Going to sleep")
+                || line.contains("onStartedGoingToSleep")
+            {
+                if display_awake {
+                    remember_framework_backlight();
+                }
+                // A new sleep cycle cancels any restore task left over from the prior wake.
+                invalidate_panel_writes();
+                display_awake = false;
+            }
+
             if (line.contains("setScreenState changed:") && line.contains("->ON"))
                 || line.contains("Waking up from")
             {
+                let restore_ticket = invalidate_panel_writes();
+                display_awake = true;
+                settings_put_async("rodin_aod_energy_hidden", "0");
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(250));
+                    restore_framework_backlight(restore_ticket);
+                });
                 fp_panel_allowed = false;
                 pending_energy_hide = false;
                 tap_clock_active = false;
@@ -381,9 +549,10 @@ fn main() {
                 && line.contains("->DOZE")
                 && !fp_only_phase
             {
-                thread::spawn(|| {
+                let ticket = invalidate_panel_writes();
+                thread::spawn(move || {
                     thread::sleep(Duration::from_millis(150));
-                    ensure_aod_backlight();
+                    ensure_aod_backlight(ticket);
                 });
             }
 
@@ -406,10 +575,14 @@ fn main() {
                 && !line.contains("energySaving mode is closed")
                 && !fp_only_phase
             {
-                if !is_all_day_aod() && !aod_scheduled_now() {
+                if !is_aod_master_enabled() {
+                    klog("power-saving AOD hide ignored: user AOD preference is disabled");
+                } else if !is_all_day_aod() && !aod_scheduled_now() {
                     tap_clock_active = false;
                     pending_energy_hide = true;
                     energy_hide_active = true;
+                    // This marker distinguishes our temporary hide from the user's AOD-off choice.
+                    settings_put_sync("rodin_aod_energy_hidden", "1");
                     // CRITICAL: Immediately disable AOD switch in background!
                     // This ensures ColorOS enters Screen-Off Fingerprint (SOFOD) mode
                     // before the screen reaches OFF, eliminating any race condition on instant pickup.
@@ -489,7 +662,8 @@ fn main() {
                         thread::sleep(Duration::from_millis(500));
                         if display_really_awake() {
                             settings_put_sync("Setting_AodSwitchEnable", "1");
-                            klog("real wake -> AOD content restored (Setting_AodSwitchEnable=1)");
+                            settings_put_sync("rodin_aod_energy_hidden", "0");
+                            klog("real wake -> AOD content restored after temporary energy hide");
                         }
                     });
                 } else {
@@ -503,3 +677,28 @@ fn main() {
         thread::sleep(Duration::from_millis(500));
     }
 }
+
+#[cfg(test)]
+mod panel_restore_tests {
+    use super::{should_restore_panel_backlight, NO_PANEL_OVERRIDE};
+
+    #[test]
+    fn restores_saved_brightness_when_temporary_fod_value_remains() {
+        assert!(should_restore_panel_backlight(Some(100), 100, 54));
+        assert!(should_restore_panel_backlight(Some(28), 28, 72));
+        assert!(should_restore_panel_backlight(Some(0), 0, 65));
+    }
+
+    #[test]
+    fn does_not_overwrite_a_new_framework_brightness() {
+        assert!(!should_restore_panel_backlight(Some(54), 100, 72));
+        assert!(!should_restore_panel_backlight(Some(80), 28, 72));
+    }
+
+    #[test]
+    fn does_not_restore_without_a_saved_baseline_or_active_override() {
+        assert!(!should_restore_panel_backlight(Some(100), 100, 0));
+        assert!(!should_restore_panel_backlight(Some(100), NO_PANEL_OVERRIDE, 72));
+    }
+}
+
