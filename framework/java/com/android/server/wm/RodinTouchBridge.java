@@ -34,7 +34,14 @@ public final class RodinTouchBridge {
         filter.addAction(Intent.ACTION_SCREEN_ON);
         filter.addAction(Intent.ACTION_SCREEN_OFF);
         context.registerReceiver(new BroadcastReceiver() {
-            @Override public void onReceive(Context context, Intent intent) { applySelectedMode(); }
+            @Override public void onReceive(Context context, Intent intent) {
+                String action = intent != null ? intent.getAction() : null;
+                if (Intent.ACTION_SCREEN_ON.equals(action)) {
+                    applyScreenOnRequest();
+                } else {
+                    applySelectedMode();
+                }
+            }
         }, filter, Context.RECEIVER_NOT_EXPORTED);
         handler.post(RodinTouchBridge::applySelectedMode);
         Log.i("RodinTouchBridge", "Watching the ColorOS double-tap preference");
@@ -46,19 +53,74 @@ public final class RodinTouchBridge {
                 sContext.getContentResolver(), PREFERENCE, 0) != 0;
     }
 
-    private static void applySelectedMode() {
-        boolean enabled = selected();
+    private static void applyScreenOnRequest() {
+        boolean preferenceEnabled = selected();
         try {
-            // Preserve the original ColorOS proximity lock when applying a preference.
+            Class<?> cls = Class.forName(
+                    "com.android.server.input.ColorTouchNodeController");
+            Object controller = cls.getMethod("getInstance").invoke(null);
+
+            boolean lockedBefore = (Boolean) cls.getMethod(
+                    "skipNodeFileWrite", int.class, String.class)
+                    .invoke(controller, 1, "1");
+
+            boolean accepted = (Boolean) cls.getMethod(
+                    "writeDoubleTapEnableNode", int.class, String.class)
+                    .invoke(controller, 2, preferenceEnabled ? "1" : "0");
+
+            boolean lockedAfter = (Boolean) cls.getMethod(
+                    "skipNodeFileWrite", int.class, String.class)
+                    .invoke(controller, 1, "1");
+
+            int desired = preferenceEnabled ? 1 : 0;
+            if (Settings.Secure.getInt(sContext.getContentResolver(),
+                    "double_tap_to_wake", 0) != desired) {
+                Settings.Secure.putInt(sContext.getContentResolver(),
+                        "double_tap_to_wake", desired);
+            }
+
+            Log.i("RodinTouchBridge",
+                    "SCREEN_ON_REQUEST forwarded: preference="
+                    + preferenceEnabled
+                    + " accepted=" + accepted
+                    + " lockBefore=" + lockedBefore
+                    + " lockAfter=" + lockedAfter);
+        } catch (Exception error) {
+            Log.e("RodinTouchBridge",
+                    "Unable to forward ColorOS SCREEN_ON_REQUEST", error);
+            applySelectedMode();
+        }
+    }
+
+    private static void applySelectedMode() {
+        boolean preferenceEnabled = selected();
+        boolean enabled = preferenceEnabled;
+        boolean proximityLocked = false;
+        try {
+            // Preserve the original ColorOS proximity lock.
             Class<?> cls = Class.forName("com.android.server.input.ColorTouchNodeController");
             Object controller = cls.getMethod("getInstance").invoke(null);
-            if (enabled && (Boolean) cls.getMethod("skipNodeFileWrite", int.class, String.class)
-                    .invoke(controller, 1, "1")) enabled = false;
-            // Keep Android's native preference aligned; the old stale value must not
-            // enable the driver after the ColorOS toggle has been switched off.
-            int desired = selected() ? 1 : 0;
-            if (Settings.Secure.getInt(sContext.getContentResolver(), "double_tap_to_wake", 0) != desired)
-                Settings.Secure.putInt(sContext.getContentResolver(), "double_tap_to_wake", desired);
+
+            if (enabled) {
+                proximityLocked = (Boolean) cls.getMethod(
+                        "skipNodeFileWrite", int.class, String.class)
+                        .invoke(controller, 1, "1");
+                if (proximityLocked) enabled = false;
+            }
+
+            // Keep Android's native preference aligned with the ColorOS preference.
+            int desired = preferenceEnabled ? 1 : 0;
+            if (Settings.Secure.getInt(sContext.getContentResolver(),
+                    "double_tap_to_wake", 0) != desired) {
+                Settings.Secure.putInt(sContext.getContentResolver(),
+                        "double_tap_to_wake", desired);
+            }
+
+            Log.i("RodinTouchBridge",
+                    "DT2W sync: preference=" + preferenceEnabled
+                    + " proximityLocked=" + proximityLocked
+                    + " mode14=" + (enabled ? 1 : 0));
+
             sendMode(enabled ? 1 : 0);
         } catch (Exception error) {
             Log.e("RodinTouchBridge", "Unable to apply the double-tap preference", error);
