@@ -5,7 +5,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
     process::{Command, Stdio},
-    sync::{atomic::{AtomicU32, AtomicU64, Ordering}, Mutex},
+    sync::{
+        atomic::{AtomicU32, AtomicU64, Ordering},
+        Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -33,6 +36,19 @@ static PANEL_WRITE_MUTEX: Mutex<()> = Mutex::new(());
 const NO_PANEL_OVERRIDE: u32 = u32::MAX;
 static LAST_FRAMEWORK_BACKLIGHT: AtomicU32 = AtomicU32::new(0);
 static LAST_PANEL_OVERRIDE: AtomicU32 = AtomicU32::new(NO_PANEL_OVERRIDE);
+// A notification may temporarily restore AOD content after the NEES 10-second
+// energy-saving path has hidden it. A generation token coalesces bursts and
+// prevents an older timeout from hiding a newer notification pulse.
+static NOTIFICATION_AOD_GENERATION: AtomicU64 = AtomicU64::new(0);
+static NOTIFICATION_AOD_ACTIVE: AtomicU32 = AtomicU32::new(0);
+// Re-hide AOD after the temporary notification pulse only when NEES itself
+// had hidden it. A notification must never turn off an AOD the user left on.
+static NOTIFICATION_AOD_REHIDE: AtomicU32 = AtomicU32::new(0);
+static NOTIFICATION_AOD_RETRY_GENERATION: AtomicU64 = AtomicU64::new(0);
+// Retry workers only enqueue a request; the main log/state loop consumes it
+// and updates its local AOD/FOD phase flags before opening a notification window.
+static NOTIFICATION_AOD_RETRY_PENDING: AtomicU32 = AtomicU32::new(0);
+static NOTIFICATION_AOD_RETRY_POWER_STATE: AtomicU32 = AtomicU32::new(0);
 
 const PUBLIC_KEY: [u8; 32] = [
     0x2d,0xef,0x5c,0x61,0x16,0x0a,0xb2,0x39,
@@ -72,8 +88,8 @@ fn sha256_file(path: &str) -> Result<String, String> {
 }
 
 fn canonical_system_prop() -> Result<(String, String), String> {
-    let raw = fs::read_to_string(SYSTEM_PROP)
-        .map_err(|e| format!("cannot read {SYSTEM_PROP}: {e}"))?;
+    let raw =
+        fs::read_to_string(SYSTEM_PROP).map_err(|e| format!("cannot read {SYSTEM_PROP}: {e}"))?;
 
     let auth = raw
         .lines()
@@ -131,12 +147,9 @@ FOD_COMPAT_SHA256={}",
         .decode(encoded_signature)
         .map_err(|_| "bad signature base64")?;
 
-    let sig_bytes: [u8; 64] = decoded
-        .try_into()
-        .map_err(|_| "wrong signature length")?;
+    let sig_bytes: [u8; 64] = decoded.try_into().map_err(|_| "wrong signature length")?;
 
-    let key = VerifyingKey::from_bytes(&PUBLIC_KEY)
-        .map_err(|_| "bad embedded public key")?;
+    let key = VerifyingKey::from_bytes(&PUBLIC_KEY).map_err(|_| "bad embedded public key")?;
 
     let signature = Signature::from_bytes(&sig_bytes);
 
@@ -161,6 +174,28 @@ fn settings_get(name: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+// ColorOS has used different Settings namespaces for adjacent AOD releases.
+// Probe them for the new-notification toggle without changing the existing
+// secure-only helpers used by the older AOD/FOD paths.
+fn settings_get_namespace(namespace: &str, name: &str) -> Option<String> {
+    let out = Command::new("/system/bin/settings")
+        .args(["get", namespace, name])
+        .output()
+        .ok()?;
+    let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if value.is_empty() || value == "null" {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+fn settings_get_any(name: &str) -> Option<String> {
+    ["secure", "system", "global"]
+        .iter()
+        .find_map(|namespace| settings_get_namespace(namespace, name))
+}
+
 fn settings_put_sync(name: &str, value: &str) {
     let _ = Command::new("/system/bin/settings")
         .args(["put", "secure", name, value])
@@ -175,17 +210,14 @@ fn settings_put_async(name: &'static str, value: &'static str) {
     });
 }
 
-
 fn invalidate_panel_writes() -> u64 {
-    PANEL_WRITE_GENERATION.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+    PANEL_WRITE_GENERATION
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1)
 }
 
 fn read_backlight() -> Option<u32> {
-    fs::read_to_string(BL)
-        .ok()?
-        .trim()
-        .parse::<u32>()
-        .ok()
+    fs::read_to_string(BL).ok()?.trim().parse::<u32>().ok()
 }
 
 fn remember_framework_backlight() {
@@ -211,7 +243,9 @@ fn should_restore_panel_backlight(
 }
 
 fn restore_framework_backlight(ticket: u64) {
-    let _writer = PANEL_WRITE_MUTEX.lock().unwrap_or_else(|error| error.into_inner());
+    let _writer = PANEL_WRITE_MUTEX
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket {
         return;
     }
@@ -274,7 +308,9 @@ fn apply_panel_backlight_with_state(
     only_if_zero: bool,
     power_state: PowerState,
 ) -> bool {
-    let _writer = PANEL_WRITE_MUTEX.lock().unwrap_or_else(|error| error.into_inner());
+    let _writer = PANEL_WRITE_MUTEX
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket {
         return false;
     }
@@ -335,6 +371,7 @@ fn write_backlight(value: u32) {
 }
 
 fn ensure_aod_backlight(ticket: u64) {
+    // Preserve the original fixed AOD panel level; ColorOS owns screen-on brightness.
     let _ = apply_panel_backlight(ticket, AOD_BL, true);
 }
 
@@ -363,37 +400,50 @@ fn is_all_day_aod() -> bool {
     if !is_aod_master_enabled() {
         return false;
     }
-    let energy = settings_get("Setting_AodUserEnergySavingSet").unwrap_or_default();
-    let imm = settings_get("Setting_AodEnableImmediate").unwrap_or_default();
+    let energy = settings_get_any("Setting_AodUserEnergySavingSet").unwrap_or_default();
+    let imm = settings_get_any("Setting_AodEnableImmediate").unwrap_or_default();
     energy == "0" && imm == "1"
 }
-
 
 // EVONIX_TEST6_SCHEDULED_AOD: Read active ColorOS scheduled-AOD window.
 // This is evaluated only on a power-saving hide event, not continuously.
 fn aod_schedule_minute(hour_key: &str, minute_key: &str) -> Option<u32> {
-    let hour = settings_get(hour_key)?.parse::<u32>().ok()?;
-    let minute = settings_get(minute_key)?.parse::<u32>().ok()?;
+    // ColorOS stores these schedule values in different namespaces across builds.
+    let hour = settings_get_any(hour_key)?.parse::<u32>().ok()?;
+    let minute = settings_get_any(minute_key)?.parse::<u32>().ok()?;
     if hour > 23 || minute > 59 {
         return None;
     }
     Some(hour * 60 + minute)
 }
 
+fn minute_in_schedule(now: u32, start: u32, end: u32) -> bool {
+    if now >= 24 * 60 || start >= 24 * 60 || end >= 24 * 60 || start == end {
+        return false;
+    }
+    if start < end {
+        start <= now && now < end
+    } else {
+        // Supports overnight intervals such as 23:00 -> 01:00.
+        now >= start || now < end
+    }
+}
+
 fn aod_scheduled_now() -> bool {
     if !is_aod_master_enabled()
-        || settings_get("Setting_AodUserSetTime").as_deref() != Some("1")
-        || settings_get("Setting_AodEnableImmediate").as_deref() != Some("0")
-        || settings_get("Setting_AodUserEnergySavingSet").as_deref() != Some("0")
+        || settings_get_any("Setting_AodUserSetTime").as_deref() != Some("1")
+        || settings_get_any("Setting_AodEnableImmediate").as_deref() != Some("0")
+        || settings_get_any("Setting_AodUserEnergySavingSet").as_deref() != Some("0")
     {
         return false;
     }
-    let Some(start) = aod_schedule_minute(
-        "Setting_AodSetTimeBeginHour", "Setting_AodSetTimeBeginMin") else {
+    let Some(start) =
+        aod_schedule_minute("Setting_AodSetTimeBeginHour", "Setting_AodSetTimeBeginMin")
+    else {
         return false;
     };
-    let Some(end) = aod_schedule_minute(
-        "Setting_AodSetTimeEndHour", "Setting_AodSetTimeEndMin") else {
+    let Some(end) = aod_schedule_minute("Setting_AodSetTimeEndHour", "Setting_AodSetTimeEndMin")
+    else {
         return false;
     };
     // Do not reinterpret an equal start/end as a full-day schedule.
@@ -415,12 +465,342 @@ fn aod_scheduled_now() -> bool {
         return false;
     }
     let now = hour * 60 + minute;
-    if start < end {
-        start <= now && now < end
-    } else {
-        // Supports overnight intervals such as 23:00 -> 01:00.
-        now >= start || now < end
+    minute_in_schedule(now, start, end)
+}
+
+// These are the actual ColorOS AOD notification controls on this build.
+// AodSettingsValueProxy.getAodNewNotificationEnable() reads
+// notification_wake_enabled with a default of 1; setAodNewNotificationEnable()
+// writes the same key. It is NOT a generic-only screen wake preference.
+// The edge-lighting notification option is stored in
+// oplus_customize_aod_curved_display_notification_switch. SystemUI also has
+// a separate message-display switch, which is accepted as an additional
+// compatibility path. Any one enabled option may request a Seamless AOD pulse.
+fn notification_trigger_enabled_values(
+    new_notifications: Option<&str>,
+    edge_lighting: Option<&str>,
+    aod_message: Option<&str>,
+) -> bool {
+    // Match the default in AodSettingsValueProxy: missing means enabled.
+    let new_enabled = match new_notifications {
+        None | Some("1") => true,
+        Some("0") => false,
+        Some(_) => false,
+    };
+    let edge_enabled = edge_lighting == Some("1");
+    let message_enabled = aod_message == Some("1");
+    new_enabled || edge_enabled || message_enabled
+}
+
+fn edge_lighting_enabled_values(edge_switch: Option<&str>, edge_color: Option<&str>) -> bool {
+    if edge_switch == Some("1") {
+        return true;
     }
+    match edge_color.map(|v| v.trim()) {
+        Some(color) if !color.is_empty() && !color.eq_ignore_ascii_case("none") => true,
+        _ => false,
+    }
+}
+
+fn is_edge_lighting_enabled() -> bool {
+    let edge_switch = settings_get_any("oplus_customize_aod_curved_display_notification_switch");
+    let edge_color =
+        settings_get_any("oplus_customize_comm_incallui_curved_display_notification_color");
+    edge_lighting_enabled_values(edge_switch.as_deref(), edge_color.as_deref())
+}
+
+fn notification_trigger_enabled() -> bool {
+    let new_notifications = settings_get_any("notification_wake_enabled");
+    let edge_lighting = settings_get_any("oplus_customize_aod_curved_display_notification_switch");
+    let edge_color =
+        settings_get_any("oplus_customize_comm_incallui_curved_display_notification_color");
+    let aod_message = settings_get_any("oplus_customize_aod_display_notification_msg_switch");
+    let enabled =
+        notification_trigger_enabled_values(
+            new_notifications.as_deref(),
+            edge_lighting.as_deref(),
+            aod_message.as_deref(),
+        ) || edge_lighting_enabled_values(edge_lighting.as_deref(), edge_color.as_deref());
+
+    klog(&format!(
+        "Notification trigger switches: notification_wake_enabled={:?} (AOD New notifications; default=1), oplus_customize_aod_curved_display_notification_switch={:?}, edge_color={:?}, oplus_customize_aod_display_notification_msg_switch={:?}, enabled={}",
+        new_notifications, edge_lighting, edge_color, aod_message, enabled
+    ));
+    enabled
+}
+
+fn notification_aod_schedule_allowed() -> bool {
+    if settings_get_any("Setting_AodUserSetTime").as_deref() != Some("1") {
+        return true;
+    }
+    if settings_get_any("Setting_AodEnableImmediate").as_deref() != Some("0")
+        || settings_get_any("Setting_AodUserEnergySavingSet").as_deref() != Some("0")
+    {
+        return false;
+    }
+
+    let Some(start) =
+        aod_schedule_minute("Setting_AodSetTimeBeginHour", "Setting_AodSetTimeBeginMin")
+    else {
+        return false;
+    };
+    let Some(end) = aod_schedule_minute("Setting_AodSetTimeEndHour", "Setting_AodSetTimeEndMin")
+    else {
+        return false;
+    };
+    if start == end {
+        return false;
+    }
+    let output = match Command::new("/system/bin/date").arg("+%H:%M").output() {
+        Ok(v) if v.status.success() => v,
+        _ => return false,
+    };
+    let local_time = String::from_utf8_lossy(&output.stdout);
+    let Some((hour, minute)) = local_time.trim().split_once(':') else {
+        return false;
+    };
+    let (Ok(hour), Ok(minute)) = (hour.parse::<u32>(), minute.parse::<u32>()) else {
+        return false;
+    };
+    if hour > 23 || minute > 59 {
+        return false;
+    }
+    let now = hour * 60 + minute;
+    minute_in_schedule(now, start, end)
+}
+
+fn notification_aod_display_allowed() -> bool {
+    let aod_master = settings_get_any("Setting_AodEnable");
+    if aod_master.as_deref() != Some("1") || !is_aod_master_enabled() {
+        klog(&format!(
+            "AOD display rejected: Setting_AodEnable={:?}, Setting_AodSwitchEnable={:?} (user AOD switch is off)",
+            aod_master, settings_get_any("Setting_AodSwitchEnable")
+        ));
+        return false;
+    }
+    if !notification_aod_schedule_allowed() {
+        klog("AOD display rejected: the user's configured AOD schedule is inactive");
+        return false;
+    }
+    true
+}
+
+fn notification_aod_user_allowed() -> bool {
+    if !notification_aod_display_allowed() {
+        return false;
+    }
+    if !notification_trigger_enabled() {
+        klog("Notification AOD rejected: all supported notification trigger switches are OFF");
+        return false;
+    }
+    true
+}
+
+fn request_coloros_aod_show() -> bool {
+    let result = Command::new("/system/bin/am")
+        .args([
+            "broadcast",
+            "--user",
+            "current",
+            "-a",
+            "com.android.systemui.aod.WAKEUP_TIME",
+            "-p",
+            "com.android.systemui",
+        ])
+        .output();
+
+    match result {
+        Ok(output) if output.status.success() => {
+            let response = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            klog(&format!(
+                "COLOROS_AOD_SHOW_REQUEST: sent WAKEUP_TIME to SystemUI without changing the AOD switch ({response})"
+            ));
+            true
+        }
+        Ok(output) => {
+            let error = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            klog(&format!(
+                "COLOROS_AOD_SHOW_REQUEST_FAILED: am broadcast exit={} stderr={error}",
+                output.status
+            ));
+            false
+        }
+        Err(error) => {
+            klog(&format!(
+                "COLOROS_AOD_SHOW_REQUEST_FAILED: unable to invoke am broadcast: {error}"
+            ));
+            false
+        }
+    }
+}
+
+fn retry_notification_when_power_state_settles() {
+    let ticket = NOTIFICATION_AOD_RETRY_GENERATION
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+    thread::spawn(move || {
+        // Bounded retries only. This worker never opens the AOD window itself:
+        // it queues one request for the authoritative daemon event loop.
+        for delay in [250u64, 650, 1200] {
+            thread::sleep(Duration::from_millis(delay));
+            if NOTIFICATION_AOD_RETRY_GENERATION.load(Ordering::Acquire) != ticket {
+                return;
+            }
+            match read_power_state() {
+                PowerState::Asleep => {
+                    NOTIFICATION_AOD_RETRY_POWER_STATE.store(1, Ordering::Release);
+                    NOTIFICATION_AOD_RETRY_PENDING.store(1, Ordering::Release);
+                    klog("NOTIFICATION_AOD_RETRY_READY: asleep state settled; queued for main daemon loop");
+                    return;
+                }
+                PowerState::Dozing => {
+                    NOTIFICATION_AOD_RETRY_POWER_STATE.store(2, Ordering::Release);
+                    NOTIFICATION_AOD_RETRY_PENDING.store(1, Ordering::Release);
+                    klog("NOTIFICATION_AOD_RETRY_READY: dozing state settled; queued for main daemon loop");
+                    return;
+                }
+                PowerState::Awake => {
+                    klog("Notification AOD retry cancelled: display is awake");
+                    return;
+                }
+                PowerState::Unknown => {}
+            }
+        }
+        if NOTIFICATION_AOD_RETRY_GENERATION.load(Ordering::Acquire) == ticket {
+            klog("Notification AOD retry expired: PowerManager state stayed unknown");
+        }
+    });
+}
+
+fn start_notification_aod_window(
+    allow_power_retry: bool,
+    settled_power_state: Option<PowerState>,
+) -> bool {
+    let observed_power_state = read_power_state();
+    // The bounded retry worker just observed a stable screen-off state. If a
+    // second dumpsys call transiently fails, retain that observation; the
+    // 250ms window worker still revalidates PowerManager before showing AOD.
+    let power_state = if observed_power_state == PowerState::Unknown {
+        settled_power_state.unwrap_or(PowerState::Unknown)
+    } else {
+        observed_power_state
+    };
+    if !matches!(power_state, PowerState::Asleep | PowerState::Dozing) {
+        klog(&format!(
+            "Notification AOD rejected: display is not screen-off (power state={:?})",
+            power_state
+        ));
+        if power_state == PowerState::Unknown && allow_power_retry {
+            retry_notification_when_power_state_settles();
+        } else if power_state == PowerState::Awake {
+            NOTIFICATION_AOD_RETRY_GENERATION.fetch_add(1, Ordering::AcqRel);
+            NOTIFICATION_AOD_RETRY_PENDING.store(0, Ordering::Release);
+            NOTIFICATION_AOD_RETRY_POWER_STATE.store(0, Ordering::Release);
+        }
+        return false;
+    }
+    NOTIFICATION_AOD_RETRY_GENERATION.fetch_add(1, Ordering::AcqRel);
+    NOTIFICATION_AOD_RETRY_PENDING.store(0, Ordering::Release);
+    NOTIFICATION_AOD_RETRY_POWER_STATE.store(0, Ordering::Release);
+    if !notification_aod_user_allowed() {
+        return false;
+    }
+
+    let energy_hidden = settings_get_any("rodin_aod_energy_hidden").as_deref() == Some("1");
+    let already_active = NOTIFICATION_AOD_ACTIVE.load(Ordering::Acquire) != 0;
+
+    // The energy-hidden marker is NEES-internal bookkeeping only. The
+    // Setting_AodSwitchEnable preference is never written by this daemon.
+    if !already_active && !is_aod_master_enabled() {
+        klog("Notification AOD ignored: the user's AOD switch is OFF");
+        return false;
+    }
+
+    if !already_active {
+        NOTIFICATION_AOD_REHIDE.store(energy_hidden as u32, Ordering::Release);
+    }
+
+    let ticket = NOTIFICATION_AOD_GENERATION
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+    NOTIFICATION_AOD_ACTIVE.store(1, Ordering::Release);
+
+    // Let NotificationManagerService finish posting the record. ColorOS'
+    // native AOD notification listener owns the actual show transition;
+    // NEES only removes its private content-hidden marker temporarily.
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(250));
+        if NOTIFICATION_AOD_GENERATION.load(Ordering::Acquire) != ticket {
+            return;
+        }
+        if !matches!(read_power_state(), PowerState::Asleep | PowerState::Dozing)
+            || !notification_aod_user_allowed()
+        {
+            NOTIFICATION_AOD_ACTIVE.store(0, Ordering::Release);
+            NOTIFICATION_AOD_REHIDE.store(0, Ordering::Release);
+            klog("NOTIFICATION_AOD_WAKE_ABORTED: display state or user preference changed before AOD restore");
+            return;
+        }
+
+        let rehide_after_window = NOTIFICATION_AOD_REHIDE.load(Ordering::Acquire) != 0;
+        if rehide_after_window {
+            settings_put_sync("rodin_aod_energy_hidden", "0");
+        }
+
+        // This is the stock SystemUI AOD wake receiver action. Its listener
+        // calls OplusDozeServiceEx.startShow(true); it does not call
+        // PowerManager.wakeUp() and does not change Setting_AodSwitchEnable.
+        let sent = request_coloros_aod_show();
+        if !sent {
+            thread::sleep(Duration::from_millis(350));
+            if matches!(read_power_state(), PowerState::Asleep | PowerState::Dozing)
+                && notification_aod_user_allowed()
+            {
+                klog("Notification AOD retry: first WAKEUP_TIME broadcast failed");
+                let _ = request_coloros_aod_show();
+            }
+        }
+        klog("NEW_NOTIFICATION_AOD_WAKE: requested native SystemUI AOD show; user AOD switch unchanged");
+
+        thread::sleep(Duration::from_millis(200));
+        if NOTIFICATION_AOD_GENERATION.load(Ordering::Acquire) == ticket
+            && matches!(read_power_state(), PowerState::Asleep | PowerState::Dozing)
+        {
+            let bl_ticket = invalidate_panel_writes();
+            ensure_aod_backlight(bl_ticket);
+        }
+
+        thread::sleep(Duration::from_secs(8));
+        if NOTIFICATION_AOD_GENERATION.load(Ordering::Acquire) != ticket {
+            return;
+        }
+        if !matches!(read_power_state(), PowerState::Asleep | PowerState::Dozing) {
+            NOTIFICATION_AOD_ACTIVE.store(0, Ordering::Release);
+            NOTIFICATION_AOD_REHIDE.store(0, Ordering::Release);
+            return;
+        }
+
+        let rehide_after_window = NOTIFICATION_AOD_REHIDE.load(Ordering::Acquire) != 0;
+        let still_allowed = notification_aod_display_allowed();
+        if !still_allowed {
+            // Also signal the main loop when the user disables AOD during a
+            // notification pulse that began while ordinary AOD was visible.
+            // This path never writes Setting_AodSwitchEnable.
+            if rehide_after_window {
+                settings_put_sync("rodin_aod_energy_hidden", "0");
+            }
+            klog("NOTIFICATION_AOD_WINDOW_END_DISABLED: user AOD preference or schedule changed during the pulse");
+        } else if rehide_after_window {
+            settings_put_sync("rodin_aod_energy_hidden", "1");
+            klog("NOTIFICATION_AOD_WINDOW_END_HIDDEN: restored NEES internal fingerprint-only marker; user AOD switch unchanged");
+        } else {
+            klog("NOTIFICATION_AOD_WINDOW_END_RESTORED: no AOD settings were changed");
+        }
+        NOTIFICATION_AOD_ACTIVE.store(0, Ordering::Release);
+        NOTIFICATION_AOD_REHIDE.store(0, Ordering::Release);
+    });
+
+    true
 }
 
 fn main() {
@@ -465,6 +845,10 @@ fn main() {
     let mut fp_only_phase = !aod_enabled;
     let mut fp_panel_allowed = !aod_enabled;
     let mut tap_clock_active = false;
+    let mut fingerprint_wake_pending = false;
+    let mut edge_lighting_active = false;
+    let mut last_hardware_tap_aod_show: Option<Instant> = None;
+    let mut last_notification_wake: Option<Instant> = None;
 
     loop {
         let mut child = match Command::new("/system/bin/logcat")
@@ -495,13 +879,77 @@ fn main() {
                 Err(_) => continue,
             };
 
+            if NOTIFICATION_AOD_RETRY_PENDING.swap(0, Ordering::AcqRel) != 0 {
+                let settled_power_state =
+                    match NOTIFICATION_AOD_RETRY_POWER_STATE.swap(0, Ordering::AcqRel) {
+                        1 => Some(PowerState::Asleep),
+                        2 => Some(PowerState::Dozing),
+                        _ => None,
+                    };
+                klog("NOTIFICATION_AOD_RETRY_CONSUMED: main daemon loop is applying the deferred notification request");
+                if start_notification_aod_window(false, settled_power_state) {
+                    fp_only_phase = false;
+                    energy_hide_active = false;
+                    pending_energy_hide = false;
+                    tap_clock_active = false;
+                    fp_panel_allowed = true;
+                }
+            }
+
             // Sample the real panel node at a low rate while Android owns it.
             // This keeps manual and automatic brightness changes without polling dumpsys.
-            if display_awake
-                && last_brightness_sample.elapsed() >= Duration::from_millis(250)
-            {
+            if display_awake && last_brightness_sample.elapsed() >= Duration::from_millis(250) {
                 remember_framework_backlight();
                 last_brightness_sample = Instant::now();
+            }
+
+            if line.contains("Waking up from")
+                && line.contains("android.service.fingerprint:WAKEUP")
+            {
+                fingerprint_wake_pending = true;
+                klog("fingerprint wake detected -> keep transient panel brightness under ColorOS/FOD control");
+            }
+
+            // A fast finger lift/authentication error is the exact failure path
+            // seen in the device log. Cancel any delayed NEES panel restore before
+            // PowerManager returns the display to DOZE.
+            if line.contains("[onError] Up too fast.")
+                || line.contains("FingerprintManager, onAuthenticationError")
+                || line.contains("FingerprintManager, onAuthenticationFailed")
+                || (line.contains("FingerprintAuthenticationClient")
+                    && line.contains("onAuthenticated(false)"))
+            {
+                invalidate_panel_writes();
+                klog(
+                    "fingerprint attempt failed/cancelled -> invalidated pending NEES panel writes",
+                );
+            }
+
+            // On a real successful fingerprint unlock, let FOD/HWC finish its
+            // illumination release, then adopt the native framework backlight
+            // without writing a value to the panel.
+            if line.contains("FingerprintAuthenticationClient")
+                && line.contains("onAuthenticated(true)")
+            {
+                thread::spawn(|| {
+                    thread::sleep(Duration::from_millis(900));
+                    if !matches!(read_power_state(), PowerState::Awake) {
+                        return;
+                    }
+                    let Some(current) = read_backlight() else {
+                        return;
+                    };
+                    let previous_override = LAST_PANEL_OVERRIDE.load(Ordering::Acquire);
+                    if current > 0 && current != previous_override {
+                        LAST_FRAMEWORK_BACKLIGHT.store(current, Ordering::Release);
+                        LAST_PANEL_OVERRIDE.store(NO_PANEL_OVERRIDE, Ordering::Release);
+                        klog(&format!("fingerprint success -> adopted ColorOS framework backlight={current} without panel write"));
+                    }
+                });
+            }
+
+            if line.contains("PowerManagerService: Going to sleep due to sleep_fingerprint") {
+                fingerprint_wake_pending = false;
             }
 
             if line.contains("PowerManagerService: Going to sleep")
@@ -512,22 +960,116 @@ fn main() {
                 }
                 // A new sleep cycle cancels any restore task left over from the prior wake.
                 invalidate_panel_writes();
+                NOTIFICATION_AOD_RETRY_GENERATION.fetch_add(1, Ordering::AcqRel);
+                NOTIFICATION_AOD_RETRY_PENDING.store(0, Ordering::Release);
+                NOTIFICATION_AOD_RETRY_POWER_STATE.store(0, Ordering::Release);
                 display_awake = false;
             }
 
-            if (line.contains("setScreenState changed:") && line.contains("->ON"))
-                || line.contains("Waking up from")
-            {
+            let screen_became_on =
+                line.contains("setScreenState changed:") && line.contains("->ON");
+            let non_fingerprint_wake = line.contains("Waking up from")
+                && !line.contains("android.service.fingerprint:WAKEUP");
+            if screen_became_on || non_fingerprint_wake {
+                let skip_panel_restore = fingerprint_wake_pending;
                 let restore_ticket = invalidate_panel_writes();
+                NOTIFICATION_AOD_RETRY_GENERATION.fetch_add(1, Ordering::AcqRel);
+                NOTIFICATION_AOD_RETRY_PENDING.store(0, Ordering::Release);
+                NOTIFICATION_AOD_RETRY_POWER_STATE.store(0, Ordering::Release);
+                NOTIFICATION_AOD_GENERATION.fetch_add(1, Ordering::AcqRel);
+                NOTIFICATION_AOD_ACTIVE.store(0, Ordering::Release);
+                NOTIFICATION_AOD_REHIDE.store(0, Ordering::Release);
                 display_awake = true;
                 settings_put_async("rodin_aod_energy_hidden", "0");
-                thread::spawn(move || {
-                    thread::sleep(Duration::from_millis(250));
-                    restore_framework_backlight(restore_ticket);
-                });
+                if skip_panel_restore {
+                    klog("fingerprint wake -> skipped NEES brightness restore; ColorOS/FOD retains panel ownership");
+                } else {
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(250));
+                        restore_framework_backlight(restore_ticket);
+                    });
+                }
+                fingerprint_wake_pending = false;
+                edge_lighting_active = false;
                 fp_panel_allowed = false;
                 pending_energy_hide = false;
                 tap_clock_active = false;
+            }
+
+            // NotificationManagerService reports every non-null enqueued notification.
+            // The JAR patch makes this log unconditional for clearable/non-clearable
+            // notifications; do not wake the physical display, only restore the
+            // temporary AOD content when both user switches and schedule permit it.
+            if line.contains("NotificationService--OplusNotificationManagerServiceExtImpl")
+                && line.contains("onNotificationEnqueued")
+            {
+                let now = Instant::now();
+                let should_trigger = last_notification_wake
+                    .map(|last| now.duration_since(last) >= Duration::from_millis(1500))
+                    .unwrap_or(true);
+                if should_trigger {
+                    last_notification_wake = Some(now);
+                    if start_notification_aod_window(true, None) {
+                        fp_only_phase = false;
+                        energy_hide_active = false;
+                        pending_energy_hide = false;
+                        tap_clock_active = false;
+                        fp_panel_allowed = true;
+                    }
+                }
+            }
+
+            if line.contains("CurvedDisplayManager-->addSideFlash") {
+                if is_edge_lighting_enabled() {
+                    edge_lighting_active = true;
+                    fp_only_phase = false;
+                    pending_energy_hide = false;
+                    fp_panel_allowed = true;
+                    let ticket = invalidate_panel_writes();
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(120));
+                        ensure_aod_backlight(ticket);
+                    });
+                    klog("EDGE_LIGHTING_ACTIVE: CurvedDisplayManager addSideFlash -> panel brightness=28");
+                }
+            }
+
+            if line.contains("CurvedDisplayManager-->onAnimationEnd")
+                || line.contains("WorkshopAodController-->removeCurvedDisplayView")
+            {
+                if edge_lighting_active {
+                    edge_lighting_active = false;
+                    if !is_aod_master_enabled()
+                        && NOTIFICATION_AOD_ACTIVE.load(Ordering::Acquire) == 0
+                    {
+                        fp_only_phase = true;
+                    }
+                    klog("EDGE_LIGHTING_END: released temporary edge-lighting panel state");
+                }
+            }
+
+            if line.contains("NOTIFICATION_AOD_WAKE_ABORTED") {
+                NOTIFICATION_AOD_ACTIVE.store(0, Ordering::Release);
+                NOTIFICATION_AOD_REHIDE.store(0, Ordering::Release);
+                fp_only_phase = true;
+                pending_energy_hide = false;
+                tap_clock_active = false;
+                fp_panel_allowed = true;
+            }
+
+            if line.contains("NOTIFICATION_AOD_WINDOW_END_HIDDEN")
+                || line.contains("NOTIFICATION_AOD_WINDOW_END_DISABLED")
+            {
+                if line.contains("NOTIFICATION_AOD_WINDOW_END_HIDDEN") {
+                    energy_hide_active = true;
+                } else {
+                    energy_hide_active = false;
+                }
+                fp_only_phase = true;
+                pending_energy_hide = false;
+                tap_clock_active = false;
+                fp_panel_allowed = true;
+                write_backlight(0);
             }
 
             // The framework restores clock content only for a real hardware tap
@@ -537,17 +1079,25 @@ fn main() {
             if line.contains("RodinAodTapBridge")
                 && line.contains("AOD clock content restored for hardware tap")
             {
-                tap_clock_active = true;
-                fp_only_phase = false;
-                pending_energy_hide = false;
-                energy_hide_active = false;
-                fp_panel_allowed = true;
+                let now = Instant::now();
+                let should_show = last_hardware_tap_aod_show
+                    .map(|last| now.duration_since(last) >= Duration::from_millis(700))
+                    .unwrap_or(true);
+                if should_show {
+                    last_hardware_tap_aod_show = Some(now);
+                    tap_clock_active = true;
+                    fp_only_phase = false;
+                    pending_energy_hide = false;
+                    energy_hide_active = false;
+                    fp_panel_allowed = true;
+                    if request_coloros_aod_show() {
+                        klog("HARDWARE_TAP_AOD_CONTENT_WAKE: requested stock WAKEUP_TIME after accepted hardware tap; user AOD switches unchanged");
+                    }
+                }
             }
 
             // 1. DOZE ENTRY (Normal AOD clock start)
-            if line.contains("setScreenState changed:")
-                && line.contains("->DOZE")
-                && !fp_only_phase
+            if line.contains("setScreenState changed:") && line.contains("->DOZE") && !fp_only_phase
             {
                 let ticket = invalidate_panel_writes();
                 thread::spawn(move || {
@@ -562,18 +1112,19 @@ fn main() {
                 if line.contains("Final-state=DOZE_SUSPEND") || line.contains("performAodUpdate") {
                     if read_backlight() == Some(0) {
                         write_backlight(AOD_BL);
-                        klog("AOD keepalive -> hold panel 28");
+                        klog("AOD keepalive -> hold original fixed AOD brightness=28");
                     }
                 }
             }
 
             // 3. POWER-SAVING (10s/smart) TIMEOUT HIDE
             if line.contains("WorkshopAodController-->onEnergySavingNotifyHide")
-                // EVONIX_TEST6_SCHEDULED_AOD: a status message saying the
-                // energy-saving mode is CLOSED must never be treated as an
-                // instruction to disable the AOD switch.
+                // A status message saying the energy-saving mode is CLOSED
+                // must never be treated as an instruction to hide AOD.
                 && !line.contains("energySaving mode is closed")
                 && !fp_only_phase
+                && NOTIFICATION_AOD_ACTIVE.load(Ordering::Acquire) == 0
+                && !edge_lighting_active
             {
                 if !is_aod_master_enabled() {
                     klog("power-saving AOD hide ignored: user AOD preference is disabled");
@@ -581,15 +1132,11 @@ fn main() {
                     tap_clock_active = false;
                     pending_energy_hide = true;
                     energy_hide_active = true;
-                    // This marker distinguishes our temporary hide from the user's AOD-off choice.
+                    // Internal marker only: never modify Setting_AodSwitchEnable.
                     settings_put_sync("rodin_aod_energy_hidden", "1");
-                    // CRITICAL: Immediately disable AOD switch in background!
-                    // This ensures ColorOS enters Screen-Off Fingerprint (SOFOD) mode
-                    // before the screen reaches OFF, eliminating any race condition on instant pickup.
-                    settings_put_async("Setting_AodSwitchEnable", "0");
                     fp_only_phase = true;
                     fp_panel_allowed = true;
-                    klog("power-saving AOD hide -> armed SOFOD (Setting_AodSwitchEnable=0)");
+                    klog("power-saving AOD hide -> armed SOFOD; user AOD switch left unchanged");
                 } else {
                     klog("EVONIX_TEST6_SCHEDULED_AOD: ignore hide (all-day or scheduled window active)");
                 }
@@ -603,7 +1150,7 @@ fn main() {
                 fp_only_phase = true;
                 fp_panel_allowed = true;
                 write_backlight(0);
-                klog("entered FP-only phase (screen OFF, panel 0)");
+                klog("entered FP-only phase (screen OFF, panel 0; AOD preference unchanged)");
             }
 
             // The user can change AOD mode without restarting this daemon.
@@ -614,12 +1161,19 @@ fn main() {
             let screen_off_transition = line.contains("setScreenState changed:")
                 && (line.contains("->DOZE") || line.contains("->OFF"));
             if screen_off_transition {
-                if !(tap_clock_active && line.contains("->DOZE")) {
+                let notif_active = NOTIFICATION_AOD_ACTIVE.load(Ordering::Acquire) != 0;
+                if !((tap_clock_active || notif_active || edge_lighting_active)
+                    && line.contains("->DOZE"))
+                {
                     tap_clock_active = false;
                     let master = is_aod_master_enabled();
                     let content = settings_get("Setting_AodSwitchEnable")
-                        .map(|value| value == "1").unwrap_or(master);
-                    fp_only_phase = power_state::hint_only_mode(master, content);
+                        .map(|value| value == "1")
+                        .unwrap_or(master);
+                    let nees_energy_hidden = energy_hide_active
+                        || settings_get_any("rodin_aod_energy_hidden").as_deref() == Some("1");
+                    fp_only_phase =
+                        nees_energy_hidden || power_state::hint_only_mode(master, content);
                 }
                 fp_panel_allowed = true;
             }
@@ -638,14 +1192,16 @@ fn main() {
                     fp_panel_allowed = true;
                     write_backlight(FP_BL);
                 } else if line.contains("setVisibility INVISIBLE") && fp_panel_allowed {
-                    write_backlight(if fp_only_phase { 0 } else { AOD_BL });
+                    if fp_only_phase {
+                        write_backlight(0);
+                    } else {
+                        write_backlight(AOD_BL);
+                    }
                 }
             }
 
             // 6. SCREEN WAKE TO ON (Device awake / interactive)
-            if line.contains("setScreenState changed:")
-                && line.contains("->ON")
-            {
+            if line.contains("setScreenState changed:") && line.contains("->ON") {
                 fp_panel_allowed = false;
                 klog("SCREEN ON -> release FP brightness control");
 
@@ -654,16 +1210,15 @@ fn main() {
                 energy_hide_active = false;
 
                 if was_energy_hidden {
-                    fp_only_phase = false;
+                    fp_only_phase = !is_aod_master_enabled();
 
-                    // Restore AOD switch for next sleep cycle in background only if
-                    // daemon temporarily hid it for power-saving timeout
+                    // Clear only NEES' private marker. The user's AOD switch
+                    // is never restored or rewritten by this daemon.
                     thread::spawn(|| {
                         thread::sleep(Duration::from_millis(500));
                         if display_really_awake() {
-                            settings_put_sync("Setting_AodSwitchEnable", "1");
                             settings_put_sync("rodin_aod_energy_hidden", "0");
-                            klog("real wake -> AOD content restored after temporary energy hide");
+                            klog("real wake -> cleared NEES energy-hidden marker; user AOD switch unchanged");
                         }
                     });
                 } else {
@@ -680,7 +1235,71 @@ fn main() {
 
 #[cfg(test)]
 mod panel_restore_tests {
-    use super::{should_restore_panel_backlight, NO_PANEL_OVERRIDE};
+    use super::{
+        notification_trigger_enabled_values, should_restore_panel_backlight, NO_PANEL_OVERRIDE,
+    };
+    use crate::AOD_BL;
+
+    #[test]
+    fn schedule_window_handles_daytime_and_overnight_ranges() {
+        use super::minute_in_schedule;
+        assert!(minute_in_schedule(9 * 60, 8 * 60, 18 * 60));
+        assert!(!minute_in_schedule(18 * 60, 8 * 60, 18 * 60));
+        assert!(minute_in_schedule(23 * 60 + 30, 23 * 60, 60));
+        assert!(minute_in_schedule(30, 23 * 60, 60));
+        assert!(!minute_in_schedule(12 * 60, 23 * 60, 60));
+        assert!(!minute_in_schedule(30, 60, 60));
+    }
+
+    #[test]
+    fn schedule_window_rejects_out_of_range_minutes() {
+        use super::minute_in_schedule;
+        assert!(!minute_in_schedule(1440, 60, 120));
+        assert!(!minute_in_schedule(60, 1440, 120));
+        assert!(!minute_in_schedule(60, 60, 1440));
+    }
+
+    #[test]
+    fn notification_wake_key_uses_the_aod_app_default_of_enabled() {
+        assert!(notification_trigger_enabled_values(None, None, None));
+        assert!(!notification_trigger_enabled_values(
+            Some("0"),
+            Some("0"),
+            Some("0")
+        ));
+    }
+
+    #[test]
+    fn edge_lighting_alone_is_a_valid_aod_notification_trigger() {
+        assert!(notification_trigger_enabled_values(
+            Some("0"),
+            Some("1"),
+            None
+        ));
+    }
+
+    #[test]
+    fn new_notifications_alone_is_a_valid_aod_notification_trigger() {
+        assert!(notification_trigger_enabled_values(
+            Some("1"),
+            Some("0"),
+            None
+        ));
+    }
+
+    #[test]
+    fn aod_message_switch_is_supported_as_compatibility_trigger() {
+        assert!(notification_trigger_enabled_values(
+            Some("0"),
+            Some("0"),
+            Some("1")
+        ));
+    }
+
+    #[test]
+    fn aod_uses_original_fixed_brightness_level() {
+        assert_eq!(AOD_BL, 28);
+    }
 
     #[test]
     fn restores_saved_brightness_when_temporary_fod_value_remains() {
@@ -698,7 +1317,10 @@ mod panel_restore_tests {
     #[test]
     fn does_not_restore_without_a_saved_baseline_or_active_override() {
         assert!(!should_restore_panel_backlight(Some(100), 100, 0));
-        assert!(!should_restore_panel_backlight(Some(100), NO_PANEL_OVERRIDE, 72));
+        assert!(!should_restore_panel_backlight(
+            Some(100),
+            NO_PANEL_OVERRIDE,
+            72
+        ));
     }
 }
-
