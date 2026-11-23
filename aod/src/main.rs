@@ -51,10 +51,8 @@ static NOTIFICATION_AOD_RETRY_PENDING: AtomicU32 = AtomicU32::new(0);
 static NOTIFICATION_AOD_RETRY_POWER_STATE: AtomicU32 = AtomicU32::new(0);
 
 const PUBLIC_KEY: [u8; 32] = [
-    0x2d,0xef,0x5c,0x61,0x16,0x0a,0xb2,0x39,
-    0x53,0xb5,0x17,0xc7,0x02,0x95,0xe5,0x2e,
-    0x3f,0x34,0xe3,0x5f,0x2d,0x77,0x52,0x8a,
-    0x4c,0xd3,0xe4,0x12,0x97,0x90,0x50,0xc0,
+    0x2d, 0xef, 0x5c, 0x61, 0x16, 0x0a, 0xb2, 0x39, 0x53, 0xb5, 0x17, 0xc7, 0x02, 0x95, 0xe5, 0x2e,
+    0x3f, 0x34, 0xe3, 0x5f, 0x2d, 0x77, 0x52, 0x8a, 0x4c, 0xd3, 0xe4, 0x12, 0x97, 0x90, 0x50, 0xc0,
 ];
 
 fn klog(msg: &str) {
@@ -373,6 +371,20 @@ fn write_backlight(value: u32) {
 fn ensure_aod_backlight(ticket: u64) {
     // Preserve the original fixed AOD panel level; ColorOS owns screen-on brightness.
     let _ = apply_panel_backlight(ticket, AOD_BL, true);
+}
+
+fn ensure_aod_backlight_settled(ticket: u64) {
+    // Recover AOD backlight quickly if HWC drops the panel to 0 after ON->DOZE,
+    // without forcing AOD_BL over a non-zero panel brightness.
+    for delay_ms in [45u64, 160, 320] {
+        thread::sleep(Duration::from_millis(delay_ms));
+        if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket {
+            return;
+        }
+        if read_backlight() == Some(0) {
+            let _ = apply_panel_backlight(ticket, AOD_BL, true);
+        }
+    }
 }
 
 fn read_power_state() -> PowerState {
@@ -957,13 +969,14 @@ fn main() {
             {
                 if display_awake {
                     remember_framework_backlight();
+                    // Only the initial Awake -> Sleep transition cancels a prior wake restore.
+                    // Late onStartedGoingToSleep logs after ON->DOZE must not cancel DOZE settle.
+                    invalidate_panel_writes();
+                    NOTIFICATION_AOD_RETRY_GENERATION.fetch_add(1, Ordering::AcqRel);
+                    NOTIFICATION_AOD_RETRY_PENDING.store(0, Ordering::Release);
+                    NOTIFICATION_AOD_RETRY_POWER_STATE.store(0, Ordering::Release);
+                    display_awake = false;
                 }
-                // A new sleep cycle cancels any restore task left over from the prior wake.
-                invalidate_panel_writes();
-                NOTIFICATION_AOD_RETRY_GENERATION.fetch_add(1, Ordering::AcqRel);
-                NOTIFICATION_AOD_RETRY_PENDING.store(0, Ordering::Release);
-                NOTIFICATION_AOD_RETRY_POWER_STATE.store(0, Ordering::Release);
-                display_awake = false;
             }
 
             let screen_became_on =
@@ -1101,8 +1114,7 @@ fn main() {
             {
                 let ticket = invalidate_panel_writes();
                 thread::spawn(move || {
-                    thread::sleep(Duration::from_millis(150));
-                    ensure_aod_backlight(ticket);
+                    ensure_aod_backlight_settled(ticket);
                 });
             }
 
@@ -1181,21 +1193,20 @@ fn main() {
             // No settings subprocesses on the pickup callback. The mode was
             // synchronized at screen-off, and write_backlight performs the
             // single fresh power-state check before changing the panel.
-            if hint_wake {
-                fp_panel_allowed = true;
-                write_backlight(FP_BL);
-                klog("Native screen-off wake -> hint brightness requested");
-            }
-
-            if line.contains("OnScreenFingerprintIcon") {
-                if line.contains("setVisibility VISIBLE") {
+            // Keep FP_BL=100 strictly for pure screen-off fingerprint hint mode
+            if fp_only_phase {
+                if hint_wake {
                     fp_panel_allowed = true;
                     write_backlight(FP_BL);
-                } else if line.contains("setVisibility INVISIBLE") && fp_panel_allowed {
-                    if fp_only_phase {
+                    klog("Native screen-off wake -> hint brightness requested");
+                }
+
+                if line.contains("OnScreenFingerprintIcon") {
+                    if line.contains("setVisibility VISIBLE") {
+                        fp_panel_allowed = true;
+                        write_backlight(FP_BL);
+                    } else if line.contains("setVisibility INVISIBLE") && fp_panel_allowed {
                         write_backlight(0);
-                    } else {
-                        write_backlight(AOD_BL);
                     }
                 }
             }
