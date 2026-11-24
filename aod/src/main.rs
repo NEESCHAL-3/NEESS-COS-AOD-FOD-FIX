@@ -373,17 +373,74 @@ fn ensure_aod_backlight(ticket: u64) {
     let _ = apply_panel_backlight(ticket, AOD_BL, true);
 }
 
-fn ensure_aod_backlight_settled(ticket: u64) {
-    // Recover AOD backlight quickly if HWC drops the panel to 0 after ON->DOZE,
-    // without forcing AOD_BL over a non-zero panel brightness.
-    for delay_ms in [45u64, 160, 320] {
-        thread::sleep(Duration::from_millis(delay_ms));
+fn write_panel_raw(value: u32) -> bool {
+    if let Ok(mut f) = OpenOptions::new().write(true).open(BL) {
+        if write!(f, "{value}").is_ok() {
+            LAST_PANEL_OVERRIDE.store(value, Ordering::Release);
+            return true;
+        }
+    }
+    false
+}
+
+fn ensure_aod_backlight_settled(ticket: u64, from_off: bool) {
+    // ON->DOZE (e.g., after failed SOFOD): panel is already live, keep fast zero-only recovery.
+    if !from_off {
+        for delay_ms in [25u64, 140, 300] {
+            thread::sleep(Duration::from_millis(delay_ms));
+            if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket {
+                return;
+            }
+            if read_backlight() == Some(0) {
+                let _ = apply_panel_backlight(ticket, AOD_BL, true);
+            }
+        }
+        return;
+    }
+
+    // OFF->DOZE (Touch/Raise-to-Wake & initial AOD):
+    // Overlap the ~110ms dumpsys power check with the ~205ms DSI panel power-on window,
+    // then smoothly ramp the OLED backlight 2 -> 28 so Seamless AOD gets a real fade-in.
+    let start = Instant::now();
+    if !read_power_state().permits_panel_override() {
+        return;
+    }
+
+    let target_ready = Duration::from_millis(205);
+    if let Some(remaining) = target_ready.checked_sub(start.elapsed()) {
+        thread::sleep(remaining);
+    }
+
+    if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket {
+        return;
+    }
+    if read_backlight() != Some(0) {
+        return;
+    }
+
+    const FADE_STEPS: [(u32, u64); 6] =
+        [(2, 24), (5, 24), (9, 26), (14, 28), (20, 28), (AOD_BL, 0)];
+
+    for (step_bl, pause_ms) in FADE_STEPS {
         if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket {
             return;
         }
-        if read_backlight() == Some(0) {
-            let _ = apply_panel_backlight(ticket, AOD_BL, true);
+        if !write_panel_raw(step_bl) {
+            break;
         }
+        if pause_ms > 0 {
+            thread::sleep(Duration::from_millis(pause_ms));
+        }
+    }
+    klog("AOD_FADE_IN_COMMITTED: smooth OFF->DOZE panel ramp 2->28 completed");
+
+    // Safety net in case panel_doze_enable finished late and dropped the ramp writes.
+    thread::sleep(Duration::from_millis(90));
+    if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket {
+        return;
+    }
+    if read_backlight() == Some(0) {
+        let _ = apply_panel_backlight(ticket, AOD_BL, true);
     }
 }
 
@@ -1103,9 +1160,11 @@ fn main() {
                     pending_energy_hide = false;
                     energy_hide_active = false;
                     fp_panel_allowed = true;
-                    if request_coloros_aod_show() {
-                        klog("HARDWARE_TAP_AOD_CONTENT_WAKE: requested stock WAKEUP_TIME after accepted hardware tap; user AOD switches unchanged");
-                    }
+                    thread::spawn(|| {
+                        if request_coloros_aod_show() {
+                            klog("HARDWARE_TAP_AOD_CONTENT_WAKE: requested stock WAKEUP_TIME after accepted hardware tap; user AOD switches unchanged");
+                        }
+                    });
                 }
             }
 
@@ -1113,8 +1172,9 @@ fn main() {
             if line.contains("setScreenState changed:") && line.contains("->DOZE") && !fp_only_phase
             {
                 let ticket = invalidate_panel_writes();
+                let from_off = line.contains("OFF->DOZE");
                 thread::spawn(move || {
-                    ensure_aod_backlight_settled(ticket);
+                    ensure_aod_backlight_settled(ticket, from_off);
                 });
             }
 
@@ -1193,6 +1253,18 @@ fn main() {
             // No settings subprocesses on the pickup callback. The mode was
             // synchronized at screen-off, and write_backlight performs the
             // single fresh power-state check before changing the panel.
+            // If AOD is enabled and was only hidden by the 10s energy-saving timeout,
+            // Raise-to-Wake restores the native AOD clock rather than FP-only hint mode.
+            if hint_wake && energy_hide_active {
+                tap_clock_active = true;
+                fp_only_phase = false;
+                pending_energy_hide = false;
+                energy_hide_active = false;
+                fp_panel_allowed = true;
+                settings_put_async("rodin_aod_energy_hidden", "0");
+                klog("PICKUP_AOD_CONTENT_WAKE: restored AOD phase on raise-to-wake; skipped FP_BL=100");
+            }
+
             // Keep FP_BL=100 strictly for pure screen-off fingerprint hint mode
             if fp_only_phase {
                 if hint_wake {
