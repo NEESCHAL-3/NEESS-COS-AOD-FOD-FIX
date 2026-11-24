@@ -29,27 +29,292 @@ const BL: &str = "/sys/devices/virtual/mi_display/disp_feature/disp-DSI-0/backli
 const AOD_BL: u32 = 28;
 static DYNAMIC_AOD_BL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(AOD_BL);
 
+#[cfg(target_os = "android")]
+mod aod_als_oneshot {
+    use super::{
+        current_aod_bl, klog, lux_to_aod_bl, read_backlight, read_power_state, write_panel_raw,
+        DYNAMIC_AOD_BL, FP_BL, PANEL_WRITE_GENERATION,
+    };
+    use std::ffi::{c_char, c_void};
+    use std::sync::atomic::Ordering;
+    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    const RTLD_NOW: i32 = 2;
+    const ALOOPER_PREPARE_ALLOW_NON_CALLBACKS: i32 = 1;
+    const OPLUS_AOD_LIGHT_TYPE: i32 = 65614;
+    const SENSOR_TYPE_LIGHT: i32 = 5;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ASensorEvent {
+        version: i32,
+        sensor: i32,
+        sensor_type: i32,
+        reserved0: i32,
+        timestamp: i64,
+        data: [f32; 16],
+        flags: u32,
+        reserved1: [i32; 3],
+    }
+
+    extern "C" {
+        fn dlopen(filename: *const c_char, flag: i32) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    type FnGetMgr = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type FnGetDef = unsafe extern "C" fn(*mut c_void, i32) -> *mut c_void;
+    type FnLooperPrep = unsafe extern "C" fn(i32) -> *mut c_void;
+    type FnLooperPoll = unsafe extern "C" fn(i32, *mut i32, *mut i32, *mut *mut c_void) -> i32;
+    type FnCreateQ = unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        i32,
+        *const c_void,
+        *mut c_void,
+    ) -> *mut c_void;
+    type FnEnable = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
+    type FnDisable = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
+    type FnSetRate = unsafe extern "C" fn(*mut c_void, *mut c_void, i32) -> i32;
+    type FnGetEv = unsafe extern "C" fn(*mut c_void, *mut ASensorEvent, usize) -> isize;
+
+    struct Signal {
+        req: Mutex<u64>,
+        cv: Condvar,
+        in_flight: std::sync::atomic::AtomicBool,
+    }
+
+    static SIGNAL: OnceLock<Signal> = OnceLock::new();
+
+    unsafe fn load_sym<T>(lib: *mut c_void, name: &'static [u8]) -> Option<T> {
+        let ptr = dlsym(lib, name.as_ptr() as *const c_char);
+        if ptr.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute_copy(&ptr))
+        }
+    }
+
+    fn smooth_adjust_live_doze(new_bl: u32) {
+        if !read_power_state().permits_panel_override() {
+            return;
+        }
+        let Some(cur) = read_backlight() else {
+            return;
+        };
+        if cur == 0 || cur == FP_BL || (new_bl as i32 - cur as i32).abs() < 6 {
+            return;
+        }
+        let ticket = PANEL_WRITE_GENERATION.load(Ordering::Acquire);
+        let steps = 5i32;
+        for i in 1..=steps {
+            if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket {
+                return;
+            }
+            let val = (cur as i32 + ((new_bl as i32 - cur as i32) * i) / steps).max(1) as u32;
+            if !write_panel_raw(val) {
+                return;
+            }
+            if i < steps {
+                thread::sleep(Duration::from_millis(22));
+            }
+        }
+        klog(&format!(
+            "AOD_ALS_ONESHOT: live DOZE adjusted {cur}->{new_bl}"
+        ));
+    }
+
+    fn worker_loop(sig: &'static Signal) {
+        unsafe {
+            let lib = dlopen(b"libandroid.so\0".as_ptr() as *const c_char, RTLD_NOW);
+            if lib.is_null() {
+                klog("AOD_ALS_ONESHOT: dlopen(libandroid.so) failed");
+                return;
+            }
+            let (
+                Some(get_mgr),
+                Some(get_def),
+                Some(looper_prep),
+                Some(looper_poll),
+                Some(create_q),
+                Some(enable_s),
+                Some(disable_s),
+                Some(set_rate),
+                Some(get_ev),
+            ) = (
+                load_sym::<FnGetMgr>(lib, b"ASensorManager_getInstanceForPackage\0"),
+                load_sym::<FnGetDef>(lib, b"ASensorManager_getDefaultSensor\0"),
+                load_sym::<FnLooperPrep>(lib, b"ALooper_prepare\0"),
+                load_sym::<FnLooperPoll>(lib, b"ALooper_pollOnce\0"),
+                load_sym::<FnCreateQ>(lib, b"ASensorManager_createEventQueue\0"),
+                load_sym::<FnEnable>(lib, b"ASensorEventQueue_enableSensor\0"),
+                load_sym::<FnDisable>(lib, b"ASensorEventQueue_disableSensor\0"),
+                load_sym::<FnSetRate>(lib, b"ASensorEventQueue_setEventRate\0"),
+                load_sym::<FnGetEv>(lib, b"ASensorEventQueue_getEvents\0"),
+            )
+            else {
+                klog("AOD_ALS_ONESHOT: missing libandroid sensor symbols");
+                return;
+            };
+
+            let mgr = get_mgr(b"nees_aodd\0".as_ptr() as *const c_char);
+            if mgr.is_null() {
+                klog("AOD_ALS_ONESHOT: ASensorManager unavailable");
+                return;
+            }
+            let mut sensor = get_def(mgr, OPLUS_AOD_LIGHT_TYPE);
+            let mut chosen_type = OPLUS_AOD_LIGHT_TYPE;
+            if sensor.is_null() {
+                sensor = get_def(mgr, SENSOR_TYPE_LIGHT);
+                chosen_type = SENSOR_TYPE_LIGHT;
+            }
+            if sensor.is_null() {
+                klog("AOD_ALS_ONESHOT: no light sensor found");
+                return;
+            }
+            let looper = looper_prep(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
+            let queue = create_q(mgr, looper, 1, std::ptr::null(), std::ptr::null_mut());
+            if queue.is_null() {
+                klog("AOD_ALS_ONESHOT: createEventQueue failed");
+                return;
+            }
+            klog(&format!(
+                "AOD_ALS_ONESHOT: worker ready (sensor_type={chosen_type})"
+            ));
+
+            let mut last_seq = 0u64;
+            let mut last_done: Option<Instant> = None;
+
+            loop {
+                {
+                    let mut guard = sig.req.lock().unwrap_or_else(|e| e.into_inner());
+                    while *guard == last_seq {
+                        guard = sig.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                    last_seq = *guard;
+                }
+
+                // Coalesce burst triggers (Single-Flight + 1.5s cooldown)
+                if let Some(prev) = last_done {
+                    if prev.elapsed() < Duration::from_millis(1500) {
+                        sig.in_flight.store(false, Ordering::Release);
+                        continue;
+                    }
+                }
+
+                if enable_s(queue, sensor) != 0 {
+                    sig.in_flight.store(false, Ordering::Release);
+                    continue;
+                }
+                let _ = set_rate(queue, sensor, 50_000);
+
+                let deadline = Instant::now() + Duration::from_millis(400);
+                let mut got_lux: Option<f32> = None;
+                let mut ev = ASensorEvent {
+                    version: 0,
+                    sensor: 0,
+                    sensor_type: 0,
+                    reserved0: 0,
+                    timestamp: 0,
+                    data: [0.0; 16],
+                    flags: 0,
+                    reserved1: [0; 3],
+                };
+
+                while Instant::now() < deadline {
+                    let rem = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .min(120) as i32;
+                    let _ = looper_poll(
+                        rem.max(10),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    );
+                    while get_ev(queue, &mut ev as *mut ASensorEvent, 1) > 0 {
+                        if ev.sensor_type == chosen_type || ev.sensor_type == SENSOR_TYPE_LIGHT {
+                            got_lux = Some(ev.data[0].max(0.0));
+                        }
+                    }
+                    if got_lux.is_some() {
+                        break;
+                    }
+                }
+
+                let _ = disable_s(queue, sensor);
+
+                if let Some(lux) = got_lux {
+                    last_done = Some(Instant::now());
+                    let new_bl = lux_to_aod_bl(lux);
+                    DYNAMIC_AOD_BL.store(new_bl, Ordering::Release);
+                    klog(&format!(
+                        "AOD_ALS_ONESHOT: fresh lux={lux:.2} -> target_bl={new_bl}"
+                    ));
+                    smooth_adjust_live_doze(current_aod_bl());
+                } else {
+                    last_done = Some(Instant::now());
+                    klog("AOD_ALS_ONESHOT: timeout waiting for 1-shot lux sample");
+                }
+                sig.in_flight.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    pub fn trigger() {
+        let sig = SIGNAL.get_or_init(|| {
+            let s = Signal {
+                req: Mutex::new(0),
+                cv: Condvar::new(),
+                in_flight: std::sync::atomic::AtomicBool::new(false),
+            };
+            s
+        });
+        static STARTED: OnceLock<()> = OnceLock::new();
+        STARTED.get_or_init(|| {
+            thread::spawn(|| worker_loop(sig));
+        });
+        if sig
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let mut guard = sig.req.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = guard.wrapping_add(1);
+        sig.cv.notify_one();
+    }
+}
+
+fn trigger_aod_als_oneshot() {
+    #[cfg(target_os = "android")]
+    aod_als_oneshot::trigger();
+}
+
 fn current_aod_bl() -> u32 {
-    DYNAMIC_AOD_BL.load(Ordering::Acquire).clamp(12, 220)
+    DYNAMIC_AOD_BL.load(Ordering::Acquire).clamp(18, 450)
 }
 
 fn lux_to_aod_bl(lux: f32) -> u32 {
     let bl = if lux <= 1.0 {
-        12.0
-    } else if lux <= 20.0 {
-        12.0 + (lux - 1.0) * (14.0 / 19.0)
-    } else if lux <= 100.0 {
-        26.0 + (lux - 20.0) * (16.0 / 80.0)
-    } else if lux <= 500.0 {
-        42.0 + (lux - 100.0) * (43.0 / 400.0)
-    } else if lux <= 2000.0 {
-        85.0 + (lux - 500.0) * (65.0 / 1500.0)
-    } else if lux <= 6000.0 {
-        150.0 + (lux - 2000.0) * (70.0 / 4000.0)
+        18.0
+    } else if lux <= 10.0 {
+        18.0 + (lux - 1.0) * (34.0 / 9.0)
+    } else if lux <= 45.0 {
+        52.0 + (lux - 10.0) * (68.0 / 35.0)
+    } else if lux <= 200.0 {
+        120.0 + (lux - 45.0) * (80.0 / 155.0)
+    } else if lux <= 1200.0 {
+        200.0 + (lux - 200.0) * (120.0 / 1000.0)
+    } else if lux <= 5000.0 {
+        320.0 + (lux - 1200.0) * (130.0 / 3800.0)
     } else {
-        220.0
+        450.0
     };
-    (bl.round() as u32).clamp(12, 220)
+    (bl.round() as u32).clamp(18, 450)
 }
 
 fn parse_f32_after(line: &str, key: &str) -> Option<f32> {
@@ -421,9 +686,51 @@ fn write_panel_raw(value: u32) -> bool {
     false
 }
 
-fn ensure_aod_backlight_settled(ticket: u64, from_off: bool) {
-    let target = current_aod_bl();
+fn fade_out_aod_backlight(ticket: u64, is_workshop: bool) {
+    let start_bl = match read_backlight() {
+        Some(v) if v > 0 => v,
+        _ => return,
+    };
 
+    // Seamless (Workshop) hides AodClockLayout ~114ms after onEnergySavingNotifyHide.
+    // Panoramic (Full-Screen) and Classic stay visible for 500-850ms before DOZE->OFF.
+    let (fractions, step_ms): (&[f32], u64) = if is_workshop {
+        (&[0.68, 0.44, 0.26, 0.14, 0.06, 0.02, 0.0], 16)
+    } else {
+        (
+            &[
+                0.78, 0.58, 0.42, 0.29, 0.19, 0.12, 0.07, 0.04, 0.02, 0.01, 0.0,
+            ],
+            32,
+        )
+    };
+
+    let mut prev_written = start_bl;
+    for (idx, &frac) in fractions.iter().enumerate() {
+        if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket {
+            return;
+        }
+        let step_bl = if frac <= 0.0 {
+            0
+        } else {
+            ((start_bl as f32) * frac).round().max(1.0) as u32
+        };
+        if step_bl != prev_written {
+            if !write_panel_raw(step_bl) {
+                break;
+            }
+            prev_written = step_bl;
+        }
+        if idx + 1 < fractions.len() {
+            thread::sleep(Duration::from_millis(step_ms));
+        }
+    }
+    klog(&format!(
+        "AOD_FADE_OUT_COMMITTED: smooth energy-saving ramp {start_bl}->0 completed (workshop={is_workshop})"
+    ));
+}
+
+fn ensure_aod_backlight_settled(ticket: u64, from_off: bool) {
     // ON->DOZE (e.g., after failed SOFOD): panel is already live, keep fast zero-only recovery.
     if !from_off {
         for delay_ms in [25u64, 140, 300] {
@@ -438,8 +745,8 @@ fn ensure_aod_backlight_settled(ticket: u64, from_off: bool) {
         return;
     }
 
-    // OFF->DOZE: overlap power-state check with DSI panel power-on, then run a comfortable
-    // 8-step logarithmic fade-in (~210ms) from 1 up to the live dynamic target brightness.
+    // OFF->DOZE: overlap power-state check with DSI panel power-on, then sample the fresh
+    // 1-shot wake ALS target and run the 8-step logarithmic fade-in (~210ms).
     let start = Instant::now();
     if !read_power_state().permits_panel_override() {
         return;
@@ -457,6 +764,7 @@ fn ensure_aod_backlight_settled(ticket: u64, from_off: bool) {
         return;
     }
 
+    let target = current_aod_bl();
     const FRACTIONS: [f32; 8] = [0.05, 0.11, 0.20, 0.32, 0.47, 0.65, 0.84, 1.00];
     let mut prev_written = 0u32;
     for (idx, frac) in FRACTIONS.iter().enumerate() {
@@ -478,13 +786,15 @@ fn ensure_aod_backlight_settled(ticket: u64, from_off: bool) {
         "AOD_FADE_IN_COMMITTED: smooth OFF->DOZE dynamic ramp 1->{target} completed"
     ));
 
-    // Safety net if panel_doze_enable finished late and dropped the ramp writes.
-    thread::sleep(Duration::from_millis(90));
-    if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket {
-        return;
-    }
-    if read_backlight() == Some(0) {
-        let _ = apply_panel_backlight(ticket, current_aod_bl(), true);
+    // Safety net: rescue if mi_display resets backlight to 0 late during DOZE settle.
+    for extra_ms in [90u64, 160] {
+        thread::sleep(Duration::from_millis(extra_ms));
+        if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket {
+            return;
+        }
+        if read_backlight() == Some(0) {
+            let _ = apply_panel_backlight(ticket, current_aod_bl(), true);
+        }
     }
 }
 
@@ -954,6 +1264,8 @@ fn main() {
     klog("started AOD=28 FP=100 (ready)");
 
     let mut pending_energy_hide = false;
+    let mut energy_hide_permitted = aod_enabled && !is_all_day_aod() && !aod_scheduled_now();
+    let mut consecutive_dark_lux: u8 = 0;
     let mut energy_hide_active = false;
     let mut fp_only_phase = !aod_enabled;
     let mut fp_panel_allowed = !aod_enabled;
@@ -1124,6 +1436,7 @@ fn main() {
                 if should_trigger {
                     last_notification_wake = Some(now);
                     if start_notification_aod_window(true, None) {
+                        trigger_aod_als_oneshot();
                         fp_only_phase = false;
                         energy_hide_active = false;
                         pending_energy_hide = false;
@@ -1199,6 +1512,7 @@ fn main() {
                     .unwrap_or(true);
                 if should_show {
                     last_hardware_tap_aod_show = Some(now);
+                    trigger_aod_als_oneshot();
                     tap_clock_active = true;
                     fp_only_phase = false;
                     pending_energy_hide = false;
@@ -1212,33 +1526,43 @@ fn main() {
                 }
             }
 
-            // Track ambient lux (from RodinSensorCompat front/AOD ALS) and ColorOS AOD levels
-            // so DOZE brightness adapts smoothly from dark rooms to direct sunlight.
-            let mut updated_aod_bl: Option<u32> = None;
+            // Track ambient lux (RodinSensorCompat front/AOD/1-shot wake ALS + ColorOS panoramic)
+            // 1-shot wake samples are taken at bl=0 (no screen leakage) so they apply immediately.
+            let mut sampled_lux: Option<f32> = None;
+            let is_aod_als_sample =
+                line.contains("RodinSensorCompat") && line.contains("synthesized AOD ALS lux=");
             if line.contains("RodinSensorCompat")
-                && (line.contains("synthesized front ALS lux=")
-                    || line.contains("synthesized AOD ALS lux="))
+                && (line.contains("synthesized front ALS lux=") || is_aod_als_sample)
             {
-                if let Some(lux) = parse_f32_after(&line, "lux=") {
-                    updated_aod_bl = Some(lux_to_aod_bl(lux));
-                }
+                sampled_lux = parse_f32_after(&line, "lux=");
             } else if line
                 .contains("OplusAODLightController-->brightnessSensorListenerForPanoramicAOD")
             {
-                if let Some(lux) = parse_f32_after(&line, "sensor lightValue=") {
-                    updated_aod_bl = Some(lux_to_aod_bl(lux));
-                }
+                sampled_lux = parse_f32_after(&line, "sensor lightValue=");
             }
-            if let Some(new_bl) = updated_aod_bl {
-                let prev_bl = DYNAMIC_AOD_BL.swap(new_bl, Ordering::AcqRel);
-                if !display_awake
-                    && !fp_only_phase
-                    && line.contains("synthesized AOD ALS lux=")
-                    && (new_bl as i32 - prev_bl as i32).abs() >= 4
-                {
-                    if let Some(cur) = read_backlight() {
-                        if cur > 0 {
-                            let _ = write_panel_raw(new_bl);
+            if let Some(lux) = sampled_lux {
+                let accept_sample = if is_aod_als_sample {
+                    consecutive_dark_lux = if lux <= 1.0 { 2 } else { 0 };
+                    true
+                } else if lux <= 1.0 {
+                    consecutive_dark_lux = consecutive_dark_lux.saturating_add(1);
+                    consecutive_dark_lux >= 2
+                } else {
+                    consecutive_dark_lux = 0;
+                    true
+                };
+                if accept_sample {
+                    let new_bl = lux_to_aod_bl(lux);
+                    let prev_bl = DYNAMIC_AOD_BL.swap(new_bl, Ordering::AcqRel);
+                    if !display_awake
+                        && !fp_only_phase
+                        && is_aod_als_sample
+                        && (new_bl as i32 - prev_bl as i32).abs() >= 6
+                    {
+                        if let Some(cur) = read_backlight() {
+                            if cur > 0 {
+                                let _ = write_panel_raw(new_bl);
+                            }
                         }
                     }
                 }
@@ -1249,6 +1573,9 @@ fn main() {
             {
                 let ticket = invalidate_panel_writes();
                 let from_off = line.contains("OFF->DOZE");
+                if from_off {
+                    trigger_aod_als_oneshot();
+                }
                 thread::spawn(move || {
                     ensure_aod_backlight_settled(ticket, from_off);
                 });
@@ -1256,38 +1583,60 @@ fn main() {
 
             // 2. ALL-DAY AOD KEEPALIVE
             // ColorOS wakes into DOZE for time updates then requests DOZE_SUSPEND.
+            // Check both immediately and after +120ms in case mi_display zeroes backlight on suspend.
             if !fp_only_phase {
                 if line.contains("Final-state=DOZE_SUSPEND") || line.contains("performAodUpdate") {
-                    if read_backlight() == Some(0) {
-                        write_backlight(current_aod_bl());
-                        klog(&format!(
-                            "AOD keepalive -> hold dynamic AOD brightness={}",
-                            current_aod_bl()
-                        ));
-                    }
+                    let ticket = PANEL_WRITE_GENERATION.load(Ordering::Acquire);
+                    thread::spawn(move || {
+                        for delay_ms in [0u64, 120] {
+                            if delay_ms > 0 {
+                                thread::sleep(Duration::from_millis(delay_ms));
+                            }
+                            if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket {
+                                return;
+                            }
+                            if read_backlight() == Some(0) {
+                                let bl = current_aod_bl();
+                                if apply_panel_backlight(ticket, bl, true) {
+                                    klog(&format!(
+                                        "AOD keepalive -> rescued panel=0 with dynamic AOD brightness={bl}"
+                                    ));
+                                }
+                            }
+                        }
+                    });
                 }
             }
 
             // 3. POWER-SAVING (10s/smart) TIMEOUT HIDE
             if line.contains("-->onEnergySavingNotifyHide")
-                // A status message saying the energy-saving mode is CLOSED
-                // must never be treated as an instruction to hide AOD.
                 && !line.contains("energySaving mode is closed")
+                && !display_awake
                 && !fp_only_phase
                 && NOTIFICATION_AOD_ACTIVE.load(Ordering::Acquire) == 0
                 && !edge_lighting_active
             {
-                if !is_aod_master_enabled() {
-                    klog("power-saving AOD hide ignored: user AOD preference is disabled");
-                } else if !is_all_day_aod() && !aod_scheduled_now() {
+                let allow_hide = if energy_hide_permitted {
+                    true
+                } else {
+                    is_aod_master_enabled() && !is_all_day_aod() && !aod_scheduled_now()
+                };
+                if allow_hide {
+                    let is_workshop = line.contains("WorkshopAodController");
+                    let ticket = invalidate_panel_writes();
+                    thread::spawn(move || {
+                        fade_out_aod_backlight(ticket, is_workshop);
+                    });
                     tap_clock_active = false;
                     pending_energy_hide = true;
                     energy_hide_active = true;
-                    // Internal marker only: never modify Setting_AodSwitchEnable.
-                    settings_put_sync("rodin_aod_energy_hidden", "1");
                     fp_only_phase = true;
                     fp_panel_allowed = true;
-                    klog("power-saving AOD hide -> armed SOFOD; user AOD switch left unchanged");
+                    // Write persistent marker asynchronously so fade-out runs with 0ms lag.
+                    settings_put_async("rodin_aod_energy_hidden", "1");
+                    klog("power-saving AOD hide -> smooth fade-out started & armed SOFOD; user AOD switch left unchanged");
+                } else if !is_aod_master_enabled() {
+                    klog("power-saving AOD hide ignored: user AOD preference is disabled");
                 } else {
                     klog("EVONIX_TEST6_SCHEDULED_AOD: ignore hide (all-day or scheduled window active)");
                 }
@@ -1300,7 +1649,9 @@ fn main() {
                 pending_energy_hide = false;
                 fp_only_phase = true;
                 fp_panel_allowed = true;
-                write_backlight(0);
+                if read_backlight() != Some(0) {
+                    write_backlight(0);
+                }
                 klog("entered FP-only phase (screen OFF, panel 0; AOD preference unchanged)");
             }
 
@@ -1318,11 +1669,11 @@ fn main() {
                 {
                     tap_clock_active = false;
                     let master = is_aod_master_enabled();
+                    energy_hide_permitted = master && !is_all_day_aod() && !aod_scheduled_now();
                     let content = settings_get("Setting_AodSwitchEnable")
                         .map(|value| value == "1")
                         .unwrap_or(master);
-                    let nees_energy_hidden = energy_hide_active
-                        || settings_get_any("rodin_aod_energy_hidden").as_deref() == Some("1");
+                    let nees_energy_hidden = energy_hide_active;
                     fp_only_phase =
                         nees_energy_hidden || power_state::hint_only_mode(master, content);
                 }
@@ -1335,6 +1686,8 @@ fn main() {
             // If AOD is enabled and was only hidden by the 10s energy-saving timeout,
             // Raise-to-Wake restores the native AOD clock rather than FP-only hint mode.
             if hint_wake && energy_hide_active {
+                trigger_aod_als_oneshot();
+                let _ = invalidate_panel_writes();
                 tap_clock_active = true;
                 fp_only_phase = false;
                 pending_energy_hide = false;
