@@ -30,13 +30,14 @@ const AOD_BL: u32 = 28;
 static DYNAMIC_AOD_BL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(AOD_BL);
 
 #[cfg(target_os = "android")]
+#[cfg(target_os = "android")]
 mod aod_als_oneshot {
     use super::{
-        current_aod_bl, klog, lux_to_aod_bl, read_backlight, read_power_state, write_panel_raw,
-        DYNAMIC_AOD_BL, FP_BL, PANEL_WRITE_GENERATION,
+        apply_panel_backlight, current_aod_bl, klog, lux_to_aod_bl, read_backlight,
+        read_power_state, write_panel_raw, DYNAMIC_AOD_BL, FP_BL, PANEL_WRITE_GENERATION,
     };
     use std::ffi::{c_char, c_void};
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Condvar, Mutex, OnceLock};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -83,10 +84,11 @@ mod aod_als_oneshot {
     struct Signal {
         req: Mutex<u64>,
         cv: Condvar,
-        in_flight: std::sync::atomic::AtomicBool,
+        in_flight: AtomicBool,
     }
 
     static SIGNAL: OnceLock<Signal> = OnceLock::new();
+    static LIVE_AOD_ACTIVE: AtomicBool = AtomicBool::new(false);
 
     unsafe fn load_sym<T>(lib: *mut c_void, name: &'static [u8]) -> Option<T> {
         let ptr = dlsym(lib, name.as_ptr() as *const c_char);
@@ -97,33 +99,46 @@ mod aod_als_oneshot {
         }
     }
 
-    fn smooth_adjust_live_doze(new_bl: u32) {
-        if !read_power_state().permits_panel_override() {
-            return;
+    fn smooth_adjust_live_doze(new_bl: u32) -> bool {
+        if !LIVE_AOD_ACTIVE.load(Ordering::Acquire) || !read_power_state().permits_panel_override()
+        {
+            return false;
         }
         let Some(cur) = read_backlight() else {
-            return;
+            return false;
         };
-        if cur == 0 || cur == FP_BL || (new_bl as i32 - cur as i32).abs() < 6 {
-            return;
+        if cur == 0 || cur == FP_BL || (new_bl as i32 - cur as i32).abs() < 5 {
+            return false;
         }
         let ticket = PANEL_WRITE_GENERATION.load(Ordering::Acquire);
-        let steps = 5i32;
+        let steps = 20usize;
+        let mut prev_written = cur;
         for i in 1..=steps {
-            if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket {
-                return;
+            if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket
+                || !LIVE_AOD_ACTIVE.load(Ordering::Acquire)
+            {
+                return false;
             }
-            let val = (cur as i32 + ((new_bl as i32 - cur as i32) * i) / steps).max(1) as u32;
-            if !write_panel_raw(val) {
-                return;
+            // Smooth cubic ease-in-out curve (~420ms total) for comfortable eye adaptation
+            let t = (i as f32) / (steps as f32);
+            let ease = t * t * (3.0 - 2.0 * t);
+            let val = ((cur as f32) + ((new_bl as f32) - (cur as f32)) * ease)
+                .round()
+                .max(1.0) as u32;
+            if val != prev_written {
+                if !write_panel_raw(val) {
+                    return false;
+                }
+                prev_written = val;
             }
             if i < steps {
-                thread::sleep(Duration::from_millis(22));
+                thread::sleep(Duration::from_millis(21));
             }
         }
         klog(&format!(
-            "AOD_ALS_ONESHOT: live DOZE adjusted {cur}->{new_bl}"
+            "AOD_SMOOTH_ADJUST: live DOZE glide {cur}->{new_bl} completed"
         ));
+        true
     }
 
     fn worker_loop(sig: &'static Signal) {
@@ -181,26 +196,75 @@ mod aod_als_oneshot {
                 return;
             }
             klog(&format!(
-                "AOD_ALS_ONESHOT: worker ready (sensor_type={chosen_type})"
+                "AOD_ALS_ONESHOT: adaptive worker ready (sensor_type={chosen_type})"
             ));
 
             let mut last_seq = 0u64;
             let mut last_done: Option<Instant> = None;
+            let mut steady_count: u32 = 0;
 
             loop {
+                let mut periodic_due = false;
                 {
                     let mut guard = sig.req.lock().unwrap_or_else(|e| e.into_inner());
-                    while *guard == last_seq {
-                        guard = sig.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if *guard != last_seq {
+                            last_seq = *guard;
+                            steady_count = 0;
+                            break;
+                        }
+                        if !LIVE_AOD_ACTIVE.load(Ordering::Acquire) {
+                            steady_count = 0;
+                            guard = sig.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            continue;
+                        }
+                        // While AOD is live, wake every 1.2s for zero-backlight rescue (no sensor
+                        // power used), and run a 100ms 1-shot ALS refresh every 10s (or 20s when
+                        // ambient light has been steady for 3 checks).
+                        let target_interval = if steady_count >= 3 {
+                            Duration::from_secs(25)
+                        } else {
+                            Duration::from_secs(10)
+                        };
+                        if let Some(prev) = last_done {
+                            if prev.elapsed() >= target_interval {
+                                periodic_due = true;
+                                break;
+                            }
+                        }
+                        let (g, _) = sig
+                            .cv
+                            .wait_timeout(guard, Duration::from_millis(3000))
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = g;
+
+                        if *guard != last_seq {
+                            last_seq = *guard;
+                            steady_count = 0;
+                            break;
+                        }
+                        if LIVE_AOD_ACTIVE.load(Ordering::Acquire)
+                            && read_power_state().permits_panel_override()
+                            && read_backlight() == Some(0)
+                        {
+                            let ticket = PANEL_WRITE_GENERATION.load(Ordering::Acquire);
+                            let bl = current_aod_bl();
+                            if apply_panel_backlight(ticket, bl, true) {
+                                klog(&format!(
+                                    "AOD_ZERO_GUARD: rescued unexpected panel=0 during active DOZE (bl={bl})"
+                                ));
+                            }
+                        }
                     }
-                    last_seq = *guard;
                 }
 
                 // Coalesce burst triggers (Single-Flight + 1.5s cooldown)
-                if let Some(prev) = last_done {
-                    if prev.elapsed() < Duration::from_millis(1500) {
-                        sig.in_flight.store(false, Ordering::Release);
-                        continue;
+                if !periodic_due {
+                    if let Some(prev) = last_done {
+                        if prev.elapsed() < Duration::from_millis(1500) {
+                            sig.in_flight.store(false, Ordering::Release);
+                            continue;
+                        }
                     }
                 }
 
@@ -245,17 +309,24 @@ mod aod_als_oneshot {
                 }
 
                 let _ = disable_s(queue, sensor);
+                last_done = Some(Instant::now());
 
                 if let Some(lux) = got_lux {
-                    last_done = Some(Instant::now());
                     let new_bl = lux_to_aod_bl(lux);
-                    DYNAMIC_AOD_BL.store(new_bl, Ordering::Release);
-                    klog(&format!(
-                        "AOD_ALS_ONESHOT: fresh lux={lux:.2} -> target_bl={new_bl}"
-                    ));
-                    smooth_adjust_live_doze(current_aod_bl());
+                    let prev_bl = DYNAMIC_AOD_BL.swap(new_bl, Ordering::AcqRel);
+                    let changed = (new_bl as i32 - prev_bl as i32).abs() >= 5;
+                    if changed {
+                        steady_count = 0;
+                    } else if periodic_due {
+                        steady_count = steady_count.saturating_add(1);
+                    }
+                    if !periodic_due || changed {
+                        klog(&format!(
+                            "AOD_ALS_ONESHOT: fresh lux={lux:.2} -> target_bl={new_bl} (periodic={periodic_due})"
+                        ));
+                    }
+                    let _ = smooth_adjust_live_doze(current_aod_bl());
                 } else {
-                    last_done = Some(Instant::now());
                     klog("AOD_ALS_ONESHOT: timeout waiting for 1-shot lux sample");
                 }
                 sig.in_flight.store(false, Ordering::Release);
@@ -263,19 +334,21 @@ mod aod_als_oneshot {
         }
     }
 
-    pub fn trigger() {
-        let sig = SIGNAL.get_or_init(|| {
-            let s = Signal {
-                req: Mutex::new(0),
-                cv: Condvar::new(),
-                in_flight: std::sync::atomic::AtomicBool::new(false),
-            };
-            s
+    fn ensure_started() -> &'static Signal {
+        let sig = SIGNAL.get_or_init(|| Signal {
+            req: Mutex::new(0),
+            cv: Condvar::new(),
+            in_flight: AtomicBool::new(false),
         });
         static STARTED: OnceLock<()> = OnceLock::new();
         STARTED.get_or_init(|| {
             thread::spawn(|| worker_loop(sig));
         });
+        sig
+    }
+
+    pub fn trigger() {
+        let sig = ensure_started();
         if sig
             .in_flight
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -287,11 +360,25 @@ mod aod_als_oneshot {
         *guard = guard.wrapping_add(1);
         sig.cv.notify_one();
     }
+
+    pub fn set_live_aod(active: bool) {
+        let sig = ensure_started();
+        let prev = LIVE_AOD_ACTIVE.swap(active, Ordering::AcqRel);
+        if active && !prev {
+            sig.cv.notify_one();
+        }
+    }
 }
 
 fn trigger_aod_als_oneshot() {
     #[cfg(target_os = "android")]
     aod_als_oneshot::trigger();
+}
+
+#[allow(unused_variables)]
+fn set_live_aod_active(active: bool) {
+    #[cfg(target_os = "android")]
+    aod_als_oneshot::set_live_aod(active);
 }
 
 fn current_aod_bl() -> u32 {
@@ -1277,7 +1364,7 @@ fn main() {
 
     loop {
         let mut child = match Command::new("/system/bin/logcat")
-            .args(["-b", "all", "-v", "brief", "-T", "1"])
+            .args(["-b", "main,system,events", "-v", "brief", "-T", "1"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -1405,6 +1492,7 @@ fn main() {
                 NOTIFICATION_AOD_GENERATION.fetch_add(1, Ordering::AcqRel);
                 NOTIFICATION_AOD_ACTIVE.store(0, Ordering::Release);
                 NOTIFICATION_AOD_REHIDE.store(0, Ordering::Release);
+                set_live_aod_active(false);
                 display_awake = true;
                 settings_put_async("rodin_aod_energy_hidden", "0");
                 if skip_panel_restore {
@@ -1553,18 +1641,7 @@ fn main() {
                 };
                 if accept_sample {
                     let new_bl = lux_to_aod_bl(lux);
-                    let prev_bl = DYNAMIC_AOD_BL.swap(new_bl, Ordering::AcqRel);
-                    if !display_awake
-                        && !fp_only_phase
-                        && is_aod_als_sample
-                        && (new_bl as i32 - prev_bl as i32).abs() >= 6
-                    {
-                        if let Some(cur) = read_backlight() {
-                            if cur > 0 {
-                                let _ = write_panel_raw(new_bl);
-                            }
-                        }
-                    }
+                    DYNAMIC_AOD_BL.store(new_bl, Ordering::Release);
                 }
             }
 
@@ -1577,6 +1654,7 @@ fn main() {
                     trigger_aod_als_oneshot();
                 }
                 thread::spawn(move || {
+                    set_live_aod_active(true);
                     ensure_aod_backlight_settled(ticket, from_off);
                 });
             }
@@ -1628,6 +1706,7 @@ fn main() {
                         fade_out_aod_backlight(ticket, is_workshop);
                     });
                     tap_clock_active = false;
+                    set_live_aod_active(false);
                     pending_energy_hide = true;
                     energy_hide_active = true;
                     fp_only_phase = true;
@@ -1646,6 +1725,7 @@ fn main() {
             if line.contains("setScreenState changed:DOZE->OFF")
                 && (pending_energy_hide || fp_only_phase)
             {
+                set_live_aod_active(false);
                 pending_energy_hide = false;
                 fp_only_phase = true;
                 fp_panel_allowed = true;

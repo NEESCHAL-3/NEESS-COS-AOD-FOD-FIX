@@ -45,14 +45,17 @@
 #define RODIN_CHOP_HANDLE     0x6f12
 #define CHOP_ACCEL_TYPE       1
 #define CHOP_GYRO_TYPE        4
-#define CHOP_INTERNAL_NS      5000000LL
+#define CHOP_INTERNAL_NS      20000000LL
+#define CHOP_BATCH_LATENCY_NS 100000000LL
 #define CHOP_DEFAULT_NS       20000000LL
 /* Balanced Chop tuning: slightly easier intentional activation, while keeping
  * a direction-coherence gate to reject unstructured impact/shake bursts. */
-#define CHOP_GYRO_TRIGGER_RAD_S       7.8f
-#define CHOP_GYRO_REARM_RAD_S         5.5f
-#define CHOP_ACCEL_TRIGGER_M_S2       10.8f
-#define CHOP_DIRECTION_COHERENCE_MIN  0.55f
+#define CHOP_GYRO_TRIGGER_RAD_S       5.5f
+#define CHOP_GYRO_REARM_RAD_S         3.5f
+#define CHOP_ACCEL_TRIGGER_M_S2       11.0f
+#define CHOP_ACCEL_FREEFALL_M_S2      3.5f
+#define CHOP_FREEFALL_MIN_NS          80000000LL
+#define CHOP_REVERSAL_DOT_MAX        -0.25f
 
 typedef struct hw_module_t hw_module_t;
 typedef struct hw_device_t hw_device_t;
@@ -264,6 +267,8 @@ static int64_t g_chop_pulses[3];
 static float g_chop_pulse_dirs[3][3];
 static unsigned g_chop_pulse_count;
 static int64_t g_chop_last_trigger_ts;
+static int64_t g_chop_veto_until_ts;
+static int64_t g_chop_freefall_start_ts;
 
 static sensor_dev_prefix *g_dev;
 
@@ -894,7 +899,8 @@ static int chop_apply_physical_locked(sensor_dev_prefix *dev, int handle)
     int rc = 0;
 
     if (g_orig_batch) {
-        rc = g_orig_batch(dev, handle, 0, period, 0);
+        int64_t latency = (g_chop_enabled && !external) ? CHOP_BATCH_LATENCY_NS : 0;
+        rc = g_orig_batch(dev, handle, 0, period, latency);
     } else if (g_orig_setDelay) {
         rc = g_orig_setDelay(dev, handle, period);
     }
@@ -906,10 +912,30 @@ static int chop_apply_physical_locked(sensor_dev_prefix *dev, int handle)
 static int chop_feed_event_locked(const sensors_event_t *ev, int64_t *trigger_ts)
 {
     if (ev->sensor == g_accel_handle || ev->type == CHOP_ACCEL_TYPE) {
-        g_chop_accel_mag = sqrtf(ev->data[0] * ev->data[0] +
-                                 ev->data[1] * ev->data[1] +
-                                 ev->data[2] * ev->data[2]);
-        g_chop_accel_ts = ev->timestamp;
+        float amag = sqrtf(ev->data[0] * ev->data[0] +
+                           ev->data[1] * ev->data[1] +
+                           ev->data[2] * ev->data[2]);
+
+        /* Keep rolling peak accel over 120ms so 100ms FIFO batch ordering never hides a flick. */
+        if (g_chop_accel_ts <= 0 ||
+            llabs(ev->timestamp - g_chop_accel_ts) > 120000000LL ||
+            amag >= g_chop_accel_mag) {
+            g_chop_accel_mag = amag;
+            g_chop_accel_ts = ev->timestamp;
+        }
+
+        /* Sustained free-fall (< 3.5 m/s^2 for >= 80ms) indicates tossing/dropping the phone,
+         * whereas brief turnaround dips during intentional wrist chops last < 40ms. */
+        if (amag < CHOP_ACCEL_FREEFALL_M_S2) {
+            if (g_chop_freefall_start_ts == 0) {
+                g_chop_freefall_start_ts = ev->timestamp;
+            } else if (ev->timestamp - g_chop_freefall_start_ts >= CHOP_FREEFALL_MIN_NS) {
+                g_chop_veto_until_ts = ev->timestamp + 900000000LL;
+                g_chop_pulse_count = 0;
+            }
+        } else {
+            g_chop_freefall_start_ts = 0;
+        }
         return 0;
     }
 
@@ -919,16 +945,41 @@ static int chop_feed_event_locked(const sensors_event_t *ev, int64_t *trigger_ts
     float gyro = sqrtf(ev->data[0] * ev->data[0] +
                        ev->data[1] * ev->data[1] +
                        ev->data[2] * ev->data[2]);
-    if (gyro < CHOP_GYRO_REARM_RAD_S)
+    if (gyro < CHOP_GYRO_REARM_RAD_S) {
         g_chop_gyro_armed = 1;
-    if (gyro < CHOP_GYRO_TRIGGER_RAD_S || !g_chop_gyro_armed)
+        return 0;
+    }
+    if (gyro < CHOP_GYRO_TRIGGER_RAD_S)
         return 0;
 
-    /* Do not consume the gyro pulse until the matching acceleration sample is
-     * valid. This lets a slightly softer deliberate wrist motion qualify on
-     * its peak instead of being disarmed by an earlier gyro threshold crossing. */
-    if (g_chop_accel_ts <= 0 || ev->timestamp < g_chop_accel_ts ||
-        ev->timestamp - g_chop_accel_ts > 25000000LL ||
+    if (ev->timestamp < g_chop_veto_until_ts) {
+        g_chop_gyro_armed = 0;
+        g_chop_pulse_count = 0;
+        return 0;
+    }
+
+    float ux = ev->data[0] / gyro;
+    float uy = ev->data[1] / gyro;
+    float uz = ev->data[2] / gyro;
+
+    /* Allow immediate re-arm if wrist rotation clearly reversed direction after >= 70ms. */
+    if (!g_chop_gyro_armed) {
+        if (g_chop_pulse_count > 0) {
+            int64_t dt_prev = ev->timestamp - g_chop_pulses[g_chop_pulse_count - 1];
+            float dot_prev = ux * g_chop_pulse_dirs[g_chop_pulse_count - 1][0] +
+                             uy * g_chop_pulse_dirs[g_chop_pulse_count - 1][1] +
+                             uz * g_chop_pulse_dirs[g_chop_pulse_count - 1][2];
+            if (dt_prev >= 70000000LL && dot_prev <= CHOP_REVERSAL_DOT_MAX) {
+                g_chop_gyro_armed = 1;
+            }
+        }
+        if (!g_chop_gyro_armed)
+            return 0;
+    }
+
+    /* Require matching linear acceleration within 120ms (FIFO-batch safe). */
+    if (g_chop_accel_ts <= 0 ||
+        llabs(ev->timestamp - g_chop_accel_ts) > 120000000LL ||
         g_chop_accel_mag < CHOP_ACCEL_TRIGGER_M_S2)
         return 0;
 
@@ -937,56 +988,55 @@ static int chop_feed_event_locked(const sensors_event_t *ev, int64_t *trigger_ts
         g_chop_gyro_armed = 0;
         return 0;
     }
+
     g_chop_gyro_armed = 0;
 
-    if (g_chop_pulse_count == 0 ||
-        ev->timestamp - g_chop_pulses[g_chop_pulse_count - 1] > 800000000LL) {
-        g_chop_pulse_count = 0;
-    }
-
-    /* Keep a sliding window: a random three-pulse impact must not block a
-     * valid intentional Chop immediately after it. */
-    if (g_chop_pulse_count >= 3) {
-        memmove(&g_chop_pulses[0], &g_chop_pulses[1],
-                2 * sizeof(g_chop_pulses[0]));
-        memmove(&g_chop_pulse_dirs[0], &g_chop_pulse_dirs[1],
-                2 * sizeof(g_chop_pulse_dirs[0]));
-        g_chop_pulse_count = 2;
+    if (g_chop_pulse_count > 0) {
+        int64_t dt = ev->timestamp - g_chop_pulses[g_chop_pulse_count - 1];
+        /* Reject bounce chatter (< 70ms) and slow walking arm swings (> 400ms). */
+        if (dt < 70000000LL)
+            return 0;
+        if (dt > 400000000LL) {
+            g_chop_pulse_count = 0;
+        } else {
+            float dot = ux * g_chop_pulse_dirs[g_chop_pulse_count - 1][0] +
+                        uy * g_chop_pulse_dirs[g_chop_pulse_count - 1][1] +
+                        uz * g_chop_pulse_dirs[g_chop_pulse_count - 1][2];
+            if (dot > CHOP_REVERSAL_DOT_MAX) {
+                LOGI("Chop pulse reset: non-reversing dot=%.2f (gyro=%.2f accel=%.2f)",
+                     dot, gyro, g_chop_accel_mag);
+                g_chop_pulse_count = 0;
+            }
+        }
     }
 
     unsigned slot = g_chop_pulse_count++;
     g_chop_pulses[slot] = ev->timestamp;
-    g_chop_pulse_dirs[slot][0] = ev->data[0] / gyro;
-    g_chop_pulse_dirs[slot][1] = ev->data[1] / gyro;
-    g_chop_pulse_dirs[slot][2] = ev->data[2] / gyro;
+    g_chop_pulse_dirs[slot][0] = ux;
+    g_chop_pulse_dirs[slot][1] = uy;
+    g_chop_pulse_dirs[slot][2] = uz;
 
-    if (g_chop_pulse_count < 3)
+    if (g_chop_pulse_count < 3) {
+        LOGI("Chop pulse #%u accepted (gyro=%.2f accel=%.2f)",
+             g_chop_pulse_count, gyro, g_chop_accel_mag);
         return 0;
-
-    /* Intentional chops in the collected traces tend to have more coherent
-     * gyro pulse directions than the recorded still/impact burst. Keep this
-     * gate moderate so a purposeful but imperfect wrist motion is still accepted.
-     * Coherence is |mean(unit gyro vectors)|. */
-    float dir_sum[3] = {0.0f, 0.0f, 0.0f};
-    for (unsigned i = 0; i < 3; ++i) {
-        dir_sum[0] += g_chop_pulse_dirs[i][0];
-        dir_sum[1] += g_chop_pulse_dirs[i][1];
-        dir_sum[2] += g_chop_pulse_dirs[i][2];
     }
-    float coherence = sqrtf(dir_sum[0] * dir_sum[0] +
-                            dir_sum[1] * dir_sum[1] +
-                            dir_sum[2] * dir_sum[2]) / 3.0f;
-    if (coherence < CHOP_DIRECTION_COHERENCE_MIN) {
-        LOGI("Chop candidate rejected: direction coherence=%.2f threshold=%.2f gyro=%.2f accel=%.2f",
-             coherence, CHOP_DIRECTION_COHERENCE_MIN, gyro, g_chop_accel_mag);
+
+    int64_t total_span = g_chop_pulses[2] - g_chop_pulses[0];
+    if (total_span > 850000000LL) {
+        g_chop_pulses[0] = g_chop_pulses[1];
+        g_chop_pulses[1] = g_chop_pulses[2];
+        memcpy(g_chop_pulse_dirs[0], g_chop_pulse_dirs[1], sizeof(g_chop_pulse_dirs[0]));
+        memcpy(g_chop_pulse_dirs[1], g_chop_pulse_dirs[2], sizeof(g_chop_pulse_dirs[1]));
+        g_chop_pulse_count = 2;
         return 0;
     }
 
     g_chop_pulse_count = 0;
     g_chop_last_trigger_ts = ev->timestamp;
+    LOGI("Chop trigger (alternating double-chop) gyro=%.2f accel=%.2f span_ms=%" PRId64,
+         gyro, g_chop_accel_mag, (int64_t)(total_span / 1000000LL));
     *trigger_ts = ev->timestamp;
-    LOGI("Chop trigger gyro=%.2f accel=%.2f coherence=%.2f ts=%" PRId64,
-         gyro, g_chop_accel_mag, coherence, ev->timestamp);
     return 1;
 }
 
@@ -1042,6 +1092,8 @@ static int compat_activate(
             memset(g_chop_pulse_dirs, 0, sizeof(g_chop_pulse_dirs));
             g_chop_gyro_armed = 1;
             g_chop_accel_ts = 0;
+            g_chop_veto_until_ts = 0;
+            g_chop_freefall_start_ts = 0;
         }
         int ra = chop_apply_physical_locked(dev, g_accel_handle);
         int rg = chop_apply_physical_locked(dev, g_gyro_handle);
@@ -1287,7 +1339,7 @@ static int compat_batch(
         if (handle == g_accel_handle) g_accel_external_ns = sampling_ns;
         else g_gyro_external_ns = sampling_ns;
         int64_t actual = g_chop_enabled && sampling_ns > CHOP_INTERNAL_NS ? CHOP_INTERNAL_NS : sampling_ns;
-        int64_t actual_latency = g_chop_enabled ? 0 : latency_ns;
+        int64_t actual_latency = g_chop_enabled ? (latency_ns < CHOP_BATCH_LATENCY_NS ? latency_ns : CHOP_BATCH_LATENCY_NS) : latency_ns;
         int rc = g_orig_batch(dev, handle, flags, actual, actual_latency);
         pthread_mutex_unlock(&g_lock);
         return rc;
@@ -1868,6 +1920,8 @@ static int compat_close(
         memset(g_chop_pulses, 0, sizeof(g_chop_pulses));
         memset(g_chop_pulse_dirs, 0, sizeof(g_chop_pulse_dirs));
         g_chop_last_trigger_ts = 0;
+        g_chop_veto_until_ts = 0;
+            g_chop_freefall_start_ts = 0;
         g_last_lux = -1.0f;
         g_last_lux_report_ts = 0;
 
