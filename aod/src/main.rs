@@ -116,6 +116,8 @@ mod aod_als_oneshot {
         for i in 1..=steps {
             if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket
                 || !LIVE_AOD_ACTIVE.load(Ordering::Acquire)
+                || crate::fod_panel_busy()
+                || crate::is_full_screen_aod_enabled()
             {
                 return false;
             }
@@ -244,6 +246,7 @@ mod aod_als_oneshot {
                             break;
                         }
                         if LIVE_AOD_ACTIVE.load(Ordering::Acquire)
+                            && !crate::fod_panel_busy()
                             && read_power_state().permits_panel_override()
                             && read_backlight() == Some(0)
                         {
@@ -426,6 +429,169 @@ static PANEL_WRITE_MUTEX: Mutex<()> = Mutex::new(());
 const NO_PANEL_OVERRIDE: u32 = u32::MAX;
 static LAST_FRAMEWORK_BACKLIGHT: AtomicU32 = AtomicU32::new(0);
 static LAST_PANEL_OVERRIDE: AtomicU32 = AtomicU32::new(NO_PANEL_OVERRIDE);
+static FP_ONLY_STATE_ATOMIC: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static LAST_DOZE_TRIGGER_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FOD_TOUCH_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FOD_RELEASE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PANORAMIC_NATIVE_BL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(target_os = "android")]
+extern "C" {
+    fn nees_sysui_injector_run() -> i32;
+}
+
+fn is_full_screen_aod_enabled() -> bool {
+    Command::new("/system/bin/settings")
+        .args(["get", "secure", "full_screen_aod"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "1")
+        .unwrap_or(false)
+}
+
+fn fod_panel_busy() -> bool {
+    if let Ok(raw) = std::fs::read_to_string("/sys/class/touch/touch_dev/fod_press_status") {
+        let t = raw.trim();
+        if !t.is_empty() && t != "0" {
+            FOD_RELEASE_MS.store(monotonic_ms(), Ordering::Release);
+            return true;
+        }
+    }
+    if FOD_TOUCH_ACTIVE.load(Ordering::Acquire) {
+        return true;
+    }
+    let rel = FOD_RELEASE_MS.load(Ordering::Acquire);
+    rel != 0 && monotonic_ms().saturating_sub(rel) < 450
+}
+
+fn monotonic_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn trigger_doze_entry_once(from_off: bool, source: &str) {
+    let now = monotonic_ms();
+    let prev = LAST_DOZE_TRIGGER_MS.load(Ordering::Acquire);
+    if now.saturating_sub(prev) < 250 {
+        return;
+    }
+    LAST_DOZE_TRIGGER_MS.store(now, Ordering::Release);
+    let ticket = invalidate_panel_writes();
+    if from_off {
+        trigger_aod_als_oneshot();
+    }
+    klog(&format!(
+        "AOD_DOZE_TRIGGER({source}): from_off={from_off} -> scheduling smooth dynamic brightness"
+    ));
+    thread::spawn(move || {
+        set_live_aod_active(true);
+        ensure_aod_backlight_settled(ticket, from_off);
+    });
+}
+
+#[cfg(target_os = "android")]
+fn spawn_screen_state_watcher() {
+    use std::ffi::{c_char, c_int, c_void};
+
+    extern "C" {
+        fn __system_property_find(name: *const c_char) -> *const c_void;
+        fn __system_property_wait(
+            pi: *const c_void,
+            old_serial: u32,
+            new_serial_ptr: *mut u32,
+            relative_timeout: *const c_void,
+        ) -> bool;
+        fn __system_property_get(name: *const c_char, value: *mut c_char) -> c_int;
+    }
+
+    thread::spawn(|| {
+        let prop_name = b"debug.tracing.screen_state ";
+        let mut pi: *const c_void = std::ptr::null();
+        let mut serial: u32 = 0;
+        let mut prev_state = String::new();
+
+        klog("SCREEN_STATE_WATCHER: started (event-driven __system_property_wait, no logcat)");
+
+        loop {
+            unsafe {
+                if pi.is_null() {
+                    pi = __system_property_find(prop_name.as_ptr() as *const c_char);
+                    if pi.is_null() {
+                        thread::sleep(Duration::from_millis(500));
+                        continue;
+                    }
+                    serial = 0;
+                }
+                let mut new_serial = serial;
+                __system_property_wait(pi, serial, &mut new_serial, std::ptr::null());
+                serial = new_serial;
+
+                let mut buf = [0u8; 92];
+                let len = __system_property_get(
+                    prop_name.as_ptr() as *const c_char,
+                    buf.as_mut_ptr() as *mut c_char,
+                );
+                let cur = if len > 0 {
+                    String::from_utf8_lossy(&buf[..len as usize])
+                        .trim()
+                        .to_string()
+                } else {
+                    String::new()
+                };
+
+                if cur != prev_state {
+                    let from_off = prev_state == "1" || prev_state.is_empty();
+                    if cur == "3" {
+                        if !FP_ONLY_STATE_ATOMIC.load(Ordering::Acquire) && is_aod_master_enabled()
+                        {
+                            trigger_doze_entry_once(from_off, "prop:DOZE");
+                        }
+                    } else if cur == "4" {
+                        if !FP_ONLY_STATE_ATOMIC.load(Ordering::Acquire) && is_aod_master_enabled()
+                        {
+                            let ticket = PANEL_WRITE_GENERATION.load(Ordering::Acquire);
+                            thread::spawn(move || {
+                                let full_screen = is_full_screen_aod_enabled();
+                                for delay_ms in [30u64, 150] {
+                                    thread::sleep(Duration::from_millis(delay_ms));
+                                    if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket
+                                        || fod_panel_busy()
+                                    {
+                                        return;
+                                    }
+                                    if !read_power_state().permits_panel_override() {
+                                        return;
+                                    }
+                                    let target = current_aod_bl();
+                                    if let Some(cur_bl) = read_backlight() {
+                                        let should_write = if full_screen {
+                                            cur_bl == 0
+                                        } else {
+                                            cur_bl == 0
+                                                || (cur_bl as i32 - target as i32).abs() >= 10
+                                        };
+                                        if should_write {
+                                            let _ = apply_panel_backlight(ticket, target, true);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    } else if cur == "2" {
+                        set_live_aod_active(false);
+                        PANORAMIC_NATIVE_BL.store(0, Ordering::Release);
+                        FOD_TOUCH_ACTIVE.store(false, Ordering::Release);
+                    }
+                    prev_state = cur;
+                }
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "android"))]
+fn spawn_screen_state_watcher() {}
 // A notification may temporarily restore AOD content after the NEES 10-second
 // energy-saving path has hidden it. A generation token coalesces bursts and
 // prevents an older timeout from hiding a newer notification pulse.
@@ -764,6 +930,9 @@ fn ensure_aod_backlight(ticket: u64) {
 }
 
 fn write_panel_raw(value: u32) -> bool {
+    if fod_panel_busy() {
+        return false;
+    }
     if let Ok(mut f) = OpenOptions::new().write(true).open(BL) {
         if write!(f, "{value}").is_ok() {
             LAST_PANEL_OVERRIDE.store(value, Ordering::Release);
@@ -818,22 +987,70 @@ fn fade_out_aod_backlight(ticket: u64, is_workshop: bool) {
 }
 
 fn ensure_aod_backlight_settled(ticket: u64, from_off: bool) {
-    // ON->DOZE (e.g., after failed SOFOD): panel is already live, keep fast zero-only recovery.
+    // ON->DOZE (e.g., after failed SOFOD): panel is already live; rescue 0 immediately
+    // and smoothly glide down/up if HWC left brightness far from the dynamic AOD target.
     if !from_off {
-        for delay_ms in [25u64, 140, 300] {
+        for delay_ms in [180u64, 380, 550] {
             thread::sleep(Duration::from_millis(delay_ms));
             if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket {
                 return;
             }
-            if read_backlight() == Some(0) {
-                let _ = apply_panel_backlight(ticket, current_aod_bl(), true);
+            if fod_panel_busy() {
+                continue;
+            }
+            if !read_power_state().permits_panel_override() {
+                return;
+            }
+            if is_full_screen_aod_enabled() {
+                if let Some(cur_now) = read_backlight() {
+                    if cur_now > 0 {
+                        PANORAMIC_NATIVE_BL.store(cur_now, Ordering::Release);
+                        return;
+                    }
+                }
+                if fod_panel_busy() {
+                    return;
+                }
+            }
+            let target = current_aod_bl();
+            if let Some(cur) = read_backlight() {
+                if cur == 0 {
+                    let _ = apply_panel_backlight(ticket, target, true);
+                } else if (cur as i32 - target as i32).abs() >= 12 {
+                    let steps = 10usize;
+                    let mut prev_written = cur;
+                    for i in 1..=steps {
+                        if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket {
+                            return;
+                        }
+                        let t = (i as f32) / (steps as f32);
+                        let ease = t * t * (3.0 - 2.0 * t);
+                        let val = ((cur as f32) + ((target as f32) - (cur as f32)) * ease)
+                            .round()
+                            .max(1.0) as u32;
+                        if val != prev_written {
+                            if !write_panel_raw(val) {
+                                return;
+                            }
+                            prev_written = val;
+                        }
+                        if i < steps {
+                            thread::sleep(Duration::from_millis(18));
+                        }
+                    }
+                    klog(&format!(
+                        "AOD_ON_DOZE_SETTLE: smooth glide {cur}->{target} completed"
+                    ));
+                    return;
+                }
             }
         }
         return;
     }
 
     // OFF->DOZE: overlap power-state check with DSI panel power-on, then sample the fresh
-    // 1-shot wake ALS target and run the 8-step logarithmic fade-in (~210ms).
+    // 1-shot wake ALS target and run a smooth ramp from current brightness (0 or HWC initial
+    // value like 4/231) to the dynamic target without abrupt jumps.
     let start = Instant::now();
     if !read_power_state().permits_panel_override() {
         return;
@@ -847,40 +1064,97 @@ fn ensure_aod_backlight_settled(ticket: u64, from_off: bool) {
     if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket {
         return;
     }
-    if read_backlight() != Some(0) {
+    let Some(start_bl) = read_backlight() else {
         return;
-    }
-
+    };
     let target = current_aod_bl();
-    const FRACTIONS: [f32; 8] = [0.05, 0.11, 0.20, 0.32, 0.47, 0.65, 0.84, 1.00];
-    let mut prev_written = 0u32;
-    for (idx, frac) in FRACTIONS.iter().enumerate() {
-        if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket {
-            return;
-        }
-        let step_bl = ((target as f32) * frac).round().max(1.0) as u32;
-        if step_bl != prev_written {
-            if !write_panel_raw(step_bl) {
-                break;
-            }
-            prev_written = step_bl;
-        }
-        if idx + 1 < FRACTIONS.len() {
-            thread::sleep(Duration::from_millis(26));
-        }
-    }
-    klog(&format!(
-        "AOD_FADE_IN_COMMITTED: smooth OFF->DOZE dynamic ramp 1->{target} completed"
-    ));
 
-    // Safety net: rescue if mi_display resets backlight to 0 late during DOZE settle.
-    for extra_ms in [90u64, 160] {
+    if start_bl == 0 {
+        const FRACTIONS: [f32; 8] = [0.05, 0.11, 0.20, 0.32, 0.47, 0.65, 0.84, 1.00];
+        let mut prev_written = 0u32;
+        for (idx, frac) in FRACTIONS.iter().enumerate() {
+            if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket {
+                return;
+            }
+            let step_bl = ((target as f32) * frac).round().max(1.0) as u32;
+            if step_bl != prev_written {
+                if !write_panel_raw(step_bl) {
+                    break;
+                }
+                prev_written = step_bl;
+            }
+            if idx + 1 < FRACTIONS.len() {
+                thread::sleep(Duration::from_millis(26));
+            }
+        }
+        klog(&format!(
+            "AOD_FADE_IN_COMMITTED: smooth OFF->DOZE dynamic ramp 1->{target} completed"
+        ));
+    } else if (start_bl as i32 - target as i32).abs() >= 8 {
+        let steps = 10usize;
+        let mut prev_written = start_bl;
+        for i in 1..=steps {
+            if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket {
+                return;
+            }
+            let t = (i as f32) / (steps as f32);
+            let ease = t * t * (3.0 - 2.0 * t);
+            let step_bl = ((start_bl as f32) + ((target as f32) - (start_bl as f32)) * ease)
+                .round()
+                .max(1.0) as u32;
+            if step_bl != prev_written {
+                if !write_panel_raw(step_bl) {
+                    break;
+                }
+                prev_written = step_bl;
+            }
+            if i < steps {
+                thread::sleep(Duration::from_millis(18));
+            }
+        }
+        klog(&format!(
+            "AOD_FADE_IN_COMMITTED: smooth OFF->DOZE glide {start_bl}->{target} completed"
+        ));
+    }
+
+    // Safety net: rescue late 0 or non-zero FOD/framework backlight overwrites during DOZE settle.
+    for extra_ms in [120u64, 220, 350] {
         thread::sleep(Duration::from_millis(extra_ms));
         if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket {
             return;
         }
-        if read_backlight() == Some(0) {
-            let _ = apply_panel_backlight(ticket, current_aod_bl(), true);
+        if !read_power_state().permits_panel_override() {
+            return;
+        }
+        let target = current_aod_bl();
+        if let Some(cur) = read_backlight() {
+            if cur == 0 {
+                let _ = apply_panel_backlight(ticket, target, true);
+                klog(&format!("AOD_DOZE_LATE_RESCUE: restored 0->{target}"));
+            } else if (cur as i32 - target as i32).abs() >= 6 {
+                let steps = 8usize;
+                let mut prev_written = cur;
+                for i in 1..=steps {
+                    if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket {
+                        return;
+                    }
+                    let t = (i as f32) / (steps as f32);
+                    let ease = t * t * (3.0 - 2.0 * t);
+                    let step_bl = ((cur as f32) + ((target as f32) - (cur as f32)) * ease)
+                        .round()
+                        .clamp(1.0, 255.0) as u32;
+                    if step_bl != prev_written {
+                        let _ = write_panel_raw(step_bl);
+                        prev_written = step_bl;
+                    }
+                    if i < steps {
+                        thread::sleep(Duration::from_millis(16));
+                    }
+                }
+                klog(&format!(
+                    "AOD_DOZE_LATE_RESCUE: smoothed late overwrite {cur}->{target}"
+                ));
+            }
         }
     }
 }
@@ -1355,6 +1629,8 @@ fn main() {
     let mut consecutive_dark_lux: u8 = 0;
     let mut energy_hide_active = false;
     let mut fp_only_phase = !aod_enabled;
+    FP_ONLY_STATE_ATOMIC.store(fp_only_phase, Ordering::Release);
+    spawn_screen_state_watcher();
     let mut fp_panel_allowed = !aod_enabled;
     let mut tap_clock_active = false;
     let mut fingerprint_wake_pending = false;
@@ -1363,6 +1639,17 @@ fn main() {
     let mut last_notification_wake: Option<Instant> = None;
 
     loop {
+        #[cfg(target_os = "android")]
+        {
+            static INJECTOR_STARTED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !INJECTOR_STARTED.swap(true, Ordering::AcqRel) {
+                thread::spawn(|| {
+                    klog("SYSUI_INJECTOR: starting embedded memfd injector thread");
+                    let _ = unsafe { nees_sysui_injector_run() };
+                });
+            }
+        }
         let mut child = match Command::new("/system/bin/logcat")
             .args(["-b", "main,system,events", "-v", "brief", "-T", "1"])
             .stdout(Stdio::piped())
@@ -1415,6 +1702,21 @@ fn main() {
                 last_brightness_sample = Instant::now();
             }
 
+            FP_ONLY_STATE_ATOMIC.store(fp_only_phase, Ordering::Release);
+            if line.contains("setLocalHBM set local hbm:2")
+                || line.contains("showUdfpsOverlay reason=8")
+                || line.contains("ALG_A: finger down")
+            {
+                FOD_TOUCH_ACTIVE.store(true, Ordering::Release);
+                let _ = invalidate_panel_writes();
+            }
+            if line.contains("setLocalHBM set local hbm:0")
+                || line.contains("showUdfpsOverlay reason=9")
+                || line.contains("ALG_A: finger up")
+            {
+                FOD_TOUCH_ACTIVE.store(false, Ordering::Release);
+                FOD_RELEASE_MS.store(monotonic_ms(), Ordering::Release);
+            }
             if line.contains("Waking up from")
                 && line.contains("android.service.fingerprint:WAKEUP")
             {
@@ -1432,9 +1734,11 @@ fn main() {
                     && line.contains("onAuthenticated(false)"))
             {
                 invalidate_panel_writes();
+                let ticket = PANEL_WRITE_GENERATION.load(Ordering::Acquire);
                 klog(
-                    "fingerprint attempt failed/cancelled -> invalidated pending NEES panel writes",
+                    "fingerprint attempt failed/cancelled -> invalidated pending NEES panel writes; scheduling smooth AOD brightness restore",
                 );
+                thread::spawn(move || ensure_aod_backlight_settled(ticket, false));
             }
 
             // On a real successful fingerprint unlock, let FOD/HWC finish its
@@ -1475,6 +1779,9 @@ fn main() {
                     NOTIFICATION_AOD_RETRY_GENERATION.fetch_add(1, Ordering::AcqRel);
                     NOTIFICATION_AOD_RETRY_PENDING.store(0, Ordering::Release);
                     NOTIFICATION_AOD_RETRY_POWER_STATE.store(0, Ordering::Release);
+                    energy_hide_active = false;
+                    pending_energy_hide = false;
+                    fp_only_phase = !is_aod_master_enabled();
                     display_awake = false;
                 }
             }
@@ -1566,10 +1873,14 @@ fn main() {
             if line.contains("NOTIFICATION_AOD_WAKE_ABORTED") {
                 NOTIFICATION_AOD_ACTIVE.store(0, Ordering::Release);
                 NOTIFICATION_AOD_REHIDE.store(0, Ordering::Release);
-                fp_only_phase = true;
+                if !display_awake && (!is_aod_master_enabled() || energy_hide_active) {
+                    fp_only_phase = true;
+                    fp_panel_allowed = true;
+                } else {
+                    fp_only_phase = !is_aod_master_enabled();
+                }
                 pending_energy_hide = false;
                 tap_clock_active = false;
-                fp_panel_allowed = true;
             }
 
             if line.contains("NOTIFICATION_AOD_WINDOW_END_HIDDEN")
@@ -1645,18 +1956,11 @@ fn main() {
                 }
             }
 
-            // 1. DOZE ENTRY (Normal AOD clock start)
+            // 1. DOZE ENTRY (Normal AOD clock start — debounced with prop watcher)
             if line.contains("setScreenState changed:") && line.contains("->DOZE") && !fp_only_phase
             {
-                let ticket = invalidate_panel_writes();
                 let from_off = line.contains("OFF->DOZE");
-                if from_off {
-                    trigger_aod_als_oneshot();
-                }
-                thread::spawn(move || {
-                    set_live_aod_active(true);
-                    ensure_aod_backlight_settled(ticket, from_off);
-                });
+                trigger_doze_entry_once(from_off, "logcat:DOZE");
             }
 
             // 2. ALL-DAY AOD KEEPALIVE
