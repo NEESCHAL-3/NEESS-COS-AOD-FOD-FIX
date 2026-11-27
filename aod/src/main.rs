@@ -441,13 +441,22 @@ extern "C" {
     fn nees_sysui_injector_run() -> i32;
 }
 
-fn is_full_screen_aod_enabled() -> bool {
-    Command::new("/system/bin/settings")
-        .args(["get", "secure", "full_screen_aod"])
+static WALLPAPER_AOD_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn refresh_wallpaper_aod_flag() -> bool {
+    let enabled = Command::new("/system/bin/settings")
+        .args(["get", "secure", "Setting_Aod_ShowWallpaper"])
         .output()
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "1")
-        .unwrap_or(false)
+        .unwrap_or(false);
+    WALLPAPER_AOD_ACTIVE.store(enabled, Ordering::Release);
+    enabled
+}
+
+fn is_full_screen_aod_enabled() -> bool {
+    WALLPAPER_AOD_ACTIVE.load(Ordering::Acquire)
 }
 
 fn fod_panel_busy() -> bool {
@@ -552,7 +561,7 @@ fn spawn_screen_state_watcher() {
                         {
                             let ticket = PANEL_WRITE_GENERATION.load(Ordering::Acquire);
                             thread::spawn(move || {
-                                let full_screen = is_full_screen_aod_enabled();
+                                let full_screen = refresh_wallpaper_aod_flag();
                                 for delay_ms in [30u64, 150] {
                                     thread::sleep(Duration::from_millis(delay_ms));
                                     if PANEL_WRITE_GENERATION.load(Ordering::Acquire) != ticket
@@ -581,6 +590,7 @@ fn spawn_screen_state_watcher() {
                     } else if cur == "2" {
                         set_live_aod_active(false);
                         PANORAMIC_NATIVE_BL.store(0, Ordering::Release);
+                        WALLPAPER_AOD_ACTIVE.store(false, Ordering::Release);
                         FOD_TOUCH_ACTIVE.store(false, Ordering::Release);
                     }
                     prev_state = cur;
@@ -1001,7 +1011,7 @@ fn ensure_aod_backlight_settled(ticket: u64, from_off: bool) {
             if !read_power_state().permits_panel_override() {
                 return;
             }
-            if is_full_screen_aod_enabled() {
+            if refresh_wallpaper_aod_flag() {
                 if let Some(cur_now) = read_backlight() {
                     if cur_now > 0 {
                         PANORAMIC_NATIVE_BL.store(cur_now, Ordering::Release);
