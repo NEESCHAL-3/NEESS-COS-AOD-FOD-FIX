@@ -96,6 +96,128 @@ static void tryWrapDreamPolicy(
     env->DeleteLocalRef(helper);
 }
 
+
+static void forceLazyBooleanTrue(JNIEnv* env, jclass kfoCls, const char* fname) {
+    jfieldID fid = env->GetStaticFieldID(kfoCls, fname, "Lkotlin/Lazy;");
+    if (env->ExceptionCheck() || !fid) { env->ExceptionClear(); return; }
+    jobject lazyObj = env->GetStaticObjectField(kfoCls, fid);
+    if (env->ExceptionCheck() || !lazyObj) { env->ExceptionClear(); return; }
+
+    jclass lazyCls = env->GetObjectClass(lazyObj);
+    jmethodID mGetVal = env->GetMethodID(lazyCls, "getValue", "()Ljava/lang/Object;");
+    jclass boolCls = env->FindClass("java/lang/Boolean");
+    jfieldID fTrue = boolCls ? env->GetStaticFieldID(boolCls, "TRUE", "Ljava/lang/Boolean;") : nullptr;
+    jmethodID mBoolVal = boolCls ? env->GetMethodID(boolCls, "booleanValue", "()Z") : nullptr;
+    jclass clsCls = env->FindClass("java/lang/Class");
+    jmethodID mGetFields = clsCls ? env->GetMethodID(clsCls, "getDeclaredFields", "()[Ljava/lang/reflect/Field;") : nullptr;
+    jclass fldCls = env->FindClass("java/lang/reflect/Field");
+    jmethodID mSetAcc = fldCls ? env->GetMethodID(fldCls, "setAccessible", "(Z)V") : nullptr;
+    jmethodID mGet = fldCls ? env->GetMethodID(fldCls, "get", "(Ljava/lang/Object;)Ljava/lang/Object;") : nullptr;
+    jmethodID mSet = fldCls ? env->GetMethodID(fldCls, "set", "(Ljava/lang/Object;Ljava/lang/Object;)V") : nullptr;
+
+    if (mGetVal && boolCls && fTrue && mBoolVal && mGetFields && mSetAcc && mGet && mSet) {
+        jobject beforeObj = env->CallObjectMethod(lazyObj, mGetVal);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        } else {
+            bool beforeVal = (beforeObj && env->IsInstanceOf(beforeObj, boolCls))
+                                 ? (env->CallBooleanMethod(beforeObj, mBoolVal) != JNI_FALSE)
+                                 : false;
+            if (beforeObj) env->DeleteLocalRef(beforeObj);
+
+            if (!beforeVal) {
+                jobject boolTrue = env->GetStaticObjectField(boolCls, fTrue);
+                jobjectArray fields = (jobjectArray)env->CallObjectMethod(lazyCls, mGetFields);
+                if (!env->ExceptionCheck() && fields) {
+                    jsize n = env->GetArrayLength(fields);
+                    for (jsize i = 0; i < n; ++i) {
+                        jobject f = env->GetObjectArrayElement(fields, i);
+                        if (!f) continue;
+                        env->CallVoidMethod(f, mSetAcc, JNI_TRUE);
+                        if (env->ExceptionCheck()) { env->ExceptionClear(); env->DeleteLocalRef(f); continue; }
+                        jobject cur = env->CallObjectMethod(f, mGet, lazyObj);
+                        if (env->ExceptionCheck()) { env->ExceptionClear(); env->DeleteLocalRef(f); continue; }
+                        if (cur && env->IsInstanceOf(cur, boolCls)) {
+                            env->CallVoidMethod(f, mSet, lazyObj, boolTrue);
+                            if (env->ExceptionCheck()) env->ExceptionClear();
+                            env->DeleteLocalRef(cur);
+                            env->DeleteLocalRef(f);
+                            break;
+                        }
+                        if (cur) env->DeleteLocalRef(cur);
+                        env->DeleteLocalRef(f);
+                    }
+                    env->DeleteLocalRef(fields);
+                } else {
+                    env->ExceptionClear();
+                }
+                if (boolTrue) env->DeleteLocalRef(boolTrue);
+            }
+
+            jobject afterObj = env->CallObjectMethod(lazyObj, mGetVal);
+            if (env->ExceptionCheck()) { env->ExceptionClear(); }
+            bool afterVal = (afterObj && env->IsInstanceOf(afterObj, boolCls))
+                                ? (env->CallBooleanMethod(afterObj, mBoolVal) != JNI_FALSE)
+                                : false;
+            if (afterObj) env->DeleteLocalRef(afterObj);
+            __android_log_print(ANDROID_LOG_INFO, "NeesAodHook",
+                                "KeyguardFeatureOption.%s: %s -> %s",
+                                fname, beforeVal ? "true" : "false", afterVal ? "true" : "false");
+        }
+    } else {
+        env->ExceptionClear();
+    }
+
+    if (fldCls) env->DeleteLocalRef(fldCls);
+    if (clsCls) env->DeleteLocalRef(clsCls);
+    if (boolCls) env->DeleteLocalRef(boolCls);
+    if (lazyCls) env->DeleteLocalRef(lazyCls);
+    env->DeleteLocalRef(lazyObj);
+}
+
+static void forceLocalHbmFeatures(JNIEnv* env, jobject classLoader) {
+    if (!env || !classLoader) return;
+    jclass clCls = env->FindClass("java/lang/ClassLoader");
+    if (!clCls) { env->ExceptionClear(); return; }
+    jmethodID mLoad = env->GetMethodID(clCls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+    if (!mLoad) { env->ExceptionClear(); env->DeleteLocalRef(clCls); return; }
+
+    jstring clsName = env->NewStringUTF("com.oplusos.systemui.common.feature.KeyguardFeatureOption");
+    jclass kfoCls = (jclass)env->CallObjectMethod(classLoader, mLoad, clsName);
+    env->DeleteLocalRef(clsName);
+    env->DeleteLocalRef(clCls);
+    if (env->ExceptionCheck() || !kfoCls) { env->ExceptionClear(); return; }
+
+    forceLazyBooleanTrue(env, kfoCls, "isLocalHBM$delegate");
+    forceLazyBooleanTrue(env, kfoCls, "isDisableAppDimLayer$delegate");
+    env->DeleteLocalRef(kfoCls);
+
+    // Also clear CommonUtils.setHasDimLayer(false) so OnScreenFingerprintUiMech skips dim layer
+    jclass clCls2 = env->FindClass("java/lang/ClassLoader");
+    if (clCls2) {
+        jmethodID mLoad2 = env->GetMethodID(clCls2, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+        if (mLoad2) {
+            jstring cuName = env->NewStringUTF("com.oplus.systemui.aod.aodclock.util.CommonUtils");
+            jclass cuCls = (jclass)env->CallObjectMethod(classLoader, mLoad2, cuName);
+            env->DeleteLocalRef(cuName);
+            if (!env->ExceptionCheck() && cuCls) {
+                jmethodID mSetDim = env->GetStaticMethodID(cuCls, "setHasDimLayer", "(Z)V");
+                if (!env->ExceptionCheck() && mSetDim) {
+                    env->CallStaticVoidMethod(cuCls, mSetDim, JNI_FALSE);
+                    if (env->ExceptionCheck()) env->ExceptionClear();
+                    else __android_log_print(ANDROID_LOG_INFO, "NeesAodHook", "Called CommonUtils.setHasDimLayer(false)");
+                } else {
+                    env->ExceptionClear();
+                }
+                env->DeleteLocalRef(cuCls);
+            } else {
+                env->ExceptionClear();
+            }
+        }
+        env->DeleteLocalRef(clCls2);
+    }
+}
+
 static void* hookWorker(void*) {
     usleep(500 * 1000);
     JavaVM* vm = getVm();
@@ -188,6 +310,7 @@ static void* hookWorker(void*) {
                        mNewProxyInstance, gClassCls);
 
     const prop_info* pi = __system_property_find("debug.tracing.screen_state");
+    forceLocalHbmFeatures(env, gClassLoader);
     uint32_t serial = 0;
     while (true) {
         if (!pi) {
@@ -204,6 +327,8 @@ static void* hookWorker(void*) {
         __system_property_get("debug.tracing.screen_state", v);
         // When entering OFF (1), DOZE (3), or DOZE_SUSPEND (4), DreamHelper.mDreamPolicy is assigned in startShow()
         if (strcmp(v, "1") == 0 || strcmp(v, "3") == 0 || strcmp(v, "4") == 0) {
+            static bool sHbmLoggedOnDoze = false;
+            if (!sHbmLoggedOnDoze) { forceLocalHbmFeatures(env, gClassLoader); sHbmLoggedOnDoze = true; }
             const int delays_ms[] = {0, 80, 200, 450, 900};
             for (int d : delays_ms) {
                 if (d > 0) usleep(d * 1000);
