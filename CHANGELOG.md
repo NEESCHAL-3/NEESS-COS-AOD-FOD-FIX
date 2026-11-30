@@ -1,5 +1,33 @@
 # Changelog
 
+## 2026-11-30 - Lock transition guard, vendor FOD properties, and `system/my_product` layout
+
+- Skip `WAKEUP_TIME` broadcasts in `request_coloros_aod_show()` (`aod/src/main.rs`) while the display is still `ON` during lock transitions to prevent clock and battery overlap in Seamless and Full-Screen AOD (`557060f`).
+- Move `my_product` FOD feature configuration into `system/my_product/etc/extension/com.oplus.oplus-feature.rodin_fod.xml` and remove the duplicate feature XML file (`557060f`).
+- Document `persist.sys.block.fingerprint=false`, `persist.oplus.display.FingerprintHideAOD.disable=1`, `persist.vendor.fingerprint.optical.iconsize=196`, and `persist.vendor.fingerprint.optical.iconlocation=278` under `Vendor Properties` in `INSTALLATION.md` (`557060f`).
+
+## 2026-11-30 - AOD brightness stabilization, panel glide serialization, and HBM/DT2W fixes
+
+- Stabilize Seamless and Full-Screen AOD dynamic brightness using a multi-sample ALS filter and startup race fix (`26ebf37`).
+- Serialize panel glides and rescues with `PANEL_GLIDE_LOCK` to eliminate AOD transition flickering (`26ebf37`).
+- Add HBM sync, fix service `211` response handling, and add proximity hide/resume handling with `WAKEUP_TIME` rescue and `ITouchFeature` DT2W (mode `14`) restore (`26ebf37`).
+- Smooth `OFF -> DOZE` fade-in and fade-out curves synced with `SystemUI` animations, clean compiler warnings in `nees-rodin-aodd`, and update `librodin_fp_compat.so` (`26ebf37`).
+
+## 2026-11-23 to 2026-11-27 - Dynamic ALS AOD, SystemUI hook, chop/DT2W, and Seamless AOD fixes
+
+- Add Seamless AOD dynamic brightness via cached `Setting_Aod_ShowWallpaper` and move `fingerprint_disable_dimlayer` feature config (`4e93cc4`).
+- Embed `memfd` SystemUI hook, add kernel `fod_press_status` lock, fix Full-Screen AOD flicker, and disable FOD DimLayer (`10552ba`).
+- Refine alternating Chop detector, adaptive smooth AOD ALS, and power usage (`72a0a59`).
+- Add DOZE-safe AOD light, chop wakeup, Oplus step bridge, and dynamic AOD brightness (`fdb70ec`).
+- Add dynamic ALS-driven AOD brightness and smooth `210ms` `OFF -> DOZE` fade-in (`5b5520b`, `30bd764`).
+- Scope FOD hint backlight to `fp_only_phase`, speed up `DOZE` recovery, and complete AOD notifications, Edge Lighting, FOD tap hooks, and blind unlock (`bc0532b`, `4c2ed75`).
+
+## 2026-11-07 to 2026-11-08 - Brightness, FOD, and DT2W proximity recovery fixes
+
+- Recover DT2W proximity lock on screen wake (`83486f8`).
+- Stabilize AOD, FOD, and fingerprint brightness (`0394f8c`).
+- Revert stale AOD brightness write cancellation after fingerprint and wake events (`b6881fa`).
+
 ## 2026-11-05 - Fingerprint completion and ROM signing
 
 - Keep fingerprint capture disarmed after successful authentication across Goodix/Jiiov sensors and Goodix/FocalTech touch variants until a new lock or biometric operation.

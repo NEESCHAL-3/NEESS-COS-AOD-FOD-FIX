@@ -2903,6 +2903,10 @@ fn request_coloros_aod_show() -> bool {
         klog("COLOROS_AOD_SHOW_REQUEST: skipped WAKEUP_TIME (All-Day AOD enabled)");
         return true;
     }
+    if read_screen_state() == "2" {
+        klog("COLOROS_AOD_SHOW_REQUEST: skipped WAKEUP_TIME (display still ON / lock transition)");
+        return true;
+    }
 
     let result = Command::new("/system/bin/am")
         .args([

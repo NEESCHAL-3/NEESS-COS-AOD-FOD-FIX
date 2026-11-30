@@ -104,6 +104,10 @@ persist.vendor.fingerprint.fod.enable=true
 persist.vendor.fingerprint.animation=true
 persist.vendor.fingerprint.sensor_location=504,2332,105
 persist.vendor.fp.vendor=goodix
+persist.sys.block.fingerprint=false
+persist.oplus.display.FingerprintHideAOD.disable=1
+persist.vendor.fingerprint.optical.iconsize=196
+persist.vendor.fingerprint.optical.iconlocation=278
 
 # Oplus optical fingerprint support
 ro.oplus.biometrics.fingerprint.optical=true
