@@ -12,3 +12,4 @@ No SystemUI patch is required.
 For the ColorOS Settings double-tap toggle, see [DT2W.md](DT2W.md).
 For hardware single-tap AOD and hint routing, see [TAP-AOD.md](TAP-AOD.md).
 For the separate call-proximity framework correction, see [PROXIMITY.md](PROXIMITY.md).
+For syncing ColorOS DOZE brightness (`debug.nees.aod.doze_bl`) to eliminate Classic/Seamless FOD brightness flashes, see [DOZE-BRIGHTNESS.md](DOZE-BRIGHTNESS.md).

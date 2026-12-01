@@ -91,9 +91,10 @@ fn is_dt2w_setting_enabled() -> bool {
 
 #[cfg(target_os = "android")]
 fn sync_doze_bl_prop(panel_bl: u32) {
-    // Map panel backlight (38..1550 on 2047 normal scale) -> oplusBrightness (0..8191, gamma ~2.15)
+    // Map panel backlight (38..1550 on 2047 normal scale) -> oplusBrightness (0..8191).
+    // Hardware-calibrated against Rodin HWC silky-brightness points (2718->196, 2938->231 => gamma 2.127).
     let norm = ((panel_bl as f32) / 2047.0).clamp(0.01, 1.0);
-    let oplus_bl = (norm.powf(1.0 / 2.15) * 8191.0).round().clamp(1.0, 8191.0) as u32;
+    let oplus_bl = (norm.powf(1.0 / 2.127) * 8191.0).round().clamp(1.0, 8191.0) as u32;
     let _ = Command::new("/system/bin/setprop")
         .args(["debug.nees.aod.doze_bl", &oplus_bl.to_string()])
         .status();
@@ -597,6 +598,7 @@ mod aod_als_oneshot {
 
                     if changed {
                         DYNAMIC_AOD_BL.store(new_bl, Ordering::Release);
+                        crate::LAST_PRE_FOD_BL.store(new_bl.clamp(38, 1550), Ordering::Release);
                         crate::sync_doze_bl_prop(new_bl);
                         crate::LAST_ALS_COMMIT_MS.store(crate::monotonic_ms(), Ordering::Release);
                         backoff_idx = 0;
@@ -792,7 +794,94 @@ static DOZE_ENTER_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 static FOD_TOUCH_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static FOD_RELEASE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+static FOD_PRESS_START_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+static FOD_MODE2_HOLD_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+static FOD_MODE2_HOLD_START_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+static FOD_AUTH_UNLOCKED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+static FOD_GUARD_WROTE_IN_MODE2: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 static PANORAMIC_NATIVE_BL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+enum FodBlAction {
+    None,
+    HoldDip(u32),
+    ClampSpike(u32),
+    SmoothSettle(u32),
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn evaluate_fod_bl_action(
+    cur: u32,
+    target: u32,
+    in_mode2: bool,
+    finger_down: bool,
+    auth_unlocked: bool,
+    since_press_ms: u64,
+    post_lift_elapsed_ms: u64,
+) -> FodBlAction {
+    if auth_unlocked || target < 38 {
+        return FodBlAction::None;
+    }
+
+    // Classic AOD / panel dip protection (e.g. HWC writes backlight=8 or 0 on mode:1->mode:2
+    // or mode:2->mode:1). Threshold 12 avoids chasing tiny HWC rounding differences while
+    // catching every real dip; safe during FOD capture because real unlock raises brightness.
+    if cur == 0 || (cur < target && (target - cur) >= 12) {
+        return FodBlAction::HoldDip(target);
+    }
+
+    // Seamless / cached-DOZE HWC spike protection (e.g. HWC replaying the initial DOZE
+    // brightness or OplusWorkShopAODLightController 91 -> backlight=231 after ALS lowered AOD).
+    if cur > target && (cur - target) >= 15 {
+        if in_mode2 {
+            // Clamp any cached DOZE HWC level (<= 400) back to the current on-screen AOD target
+            // while the finger is down and before unlock can complete.
+            if finger_down && since_press_ms <= 150 && cur <= 400 {
+                return FodBlAction::ClampSpike(target);
+            }
+        } else {
+            // Back in DOZE (screen_state 3/4): immediately clamp fast post-FOD spikes (e.g. 231),
+            // or smoothly glide down if settled later.
+            if finger_down || post_lift_elapsed_ms < 80 {
+                return FodBlAction::ClampSpike(target);
+            }
+            return FodBlAction::SmoothSettle(target);
+        }
+    }
+
+    FodBlAction::None
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn fod_hold_target_bl() -> u32 {
+    // Prefer the steady pre-FOD panel level latched before the user's hand approached
+    // the sensor, preventing hand-shadow ALS dips from shifting brightness mid-touch.
+    let saved = LAST_PRE_FOD_BL.load(Ordering::Acquire);
+    if saved >= 38 {
+        saved.clamp(38, 1550)
+    } else {
+        current_aod_bl()
+    }
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn is_fod_press_sysfs_down() -> bool {
+    std::fs::read_to_string("/sys/class/touch/touch_dev/fod_press_status")
+        .map(|v| {
+            let t = v.trim();
+            !t.is_empty() && t != "0"
+        })
+        .unwrap_or(false)
+}
 
 #[cfg(target_os = "android")]
 extern "C" {
@@ -886,10 +975,19 @@ mod direct_als {
         }
     }
 
+    pub fn wake_fod_bl_guard() {
+        let (lock, cv) = aod_signal();
+        let _g = lock.lock();
+        cv.notify_all();
+    }
+
     fn wait_until_aod_active() {
         let (lock, cv) = aod_signal();
         if let Ok(mut g) = lock.lock() {
-            while !*g && !crate::aod_als_oneshot::LIVE_AOD_ACTIVE.load(Ordering::Acquire) {
+            while !*g
+                && !crate::aod_als_oneshot::LIVE_AOD_ACTIVE.load(Ordering::Acquire)
+                && !crate::FOD_MODE2_HOLD_ACTIVE.load(Ordering::Acquire)
+            {
                 g = match cv.wait(g) {
                     Ok(v) => v,
                     Err(e) => e.into_inner(),
@@ -977,115 +1075,279 @@ mod direct_als {
         let mut was_busy = false;
         let mut aod_entry_checked = false;
         let mut zero_streak: u8 = 0;
+        let mut last_down_logged: Option<(u32, bool)> = None;
         loop {
-            if !crate::aod_als_oneshot::LIVE_AOD_ACTIVE.load(Ordering::Acquire) {
+            let live_aod_now = crate::aod_als_oneshot::LIVE_AOD_ACTIVE.load(Ordering::Acquire);
+            let mut mode2_hold = crate::FOD_MODE2_HOLD_ACTIVE.load(Ordering::Acquire);
+            if mode2_hold && crate::FOD_AUTH_UNLOCKED.load(Ordering::Acquire) {
+                crate::FOD_MODE2_HOLD_ACTIVE.store(false, Ordering::Release);
+                mode2_hold = false;
+            }
+            if !live_aod_now && !mode2_hold {
                 was_busy = false;
                 aod_entry_checked = false;
                 zero_streak = 0;
+                last_down_logged = None;
                 wait_until_aod_active();
                 continue;
             }
-            if !aod_entry_checked {
+            if live_aod_now && !aod_entry_checked {
                 aod_entry_checked = true;
                 let _ = crate::refresh_wallpaper_aod_flag();
                 let _ = crate::refresh_dt2w_setting();
+                let _ = crate::is_all_day_aod();
                 let rel = crate::FOD_RELEASE_MS.load(Ordering::Acquire);
                 if rel != 0 && crate::monotonic_ms().saturating_sub(rel) < 1500 {
-                    let saved = crate::LAST_PRE_FOD_BL.load(Ordering::Acquire);
-                    if saved >= 38 {}
                     was_busy = true;
                 }
             }
             let _ = crate::is_full_screen_aod_enabled();
-            let raw_down = std::fs::read_to_string("/sys/class/touch/touch_dev/fod_press_status")
-                .map(|v| {
-                    let t = v.trim();
-                    !t.is_empty() && t != "0"
-                })
-                .unwrap_or(false);
+            let now_ms = crate::monotonic_ms();
+            let raw_down = crate::is_fod_press_sysfs_down();
             let busy = raw_down || crate::FOD_TOUCH_ACTIVE.load(Ordering::Acquire);
+            let st_now = current_screen_state();
+
+            if mode2_hold {
+                let hold_start = crate::FOD_MODE2_HOLD_START_MS.load(Ordering::Acquire);
+                let rel = crate::FOD_RELEASE_MS.load(Ordering::Acquire);
+                let timed_out_down =
+                    st_now == "2" && hold_start != 0 && now_ms.saturating_sub(hold_start) > 2000;
+                let timed_out_after_lift =
+                    st_now == "2" && !busy && rel != 0 && now_ms.saturating_sub(rel) > 400;
+                if st_now == "1"
+                    || crate::FOD_AUTH_UNLOCKED.load(Ordering::Acquire)
+                    || timed_out_down
+                    || timed_out_after_lift
+                {
+                    crate::FOD_MODE2_HOLD_ACTIVE.store(false, Ordering::Release);
+                    mode2_hold = false;
+                }
+            }
+
             if busy {
-                crate::FOD_RELEASE_MS.store(crate::monotonic_ms(), Ordering::Release);
+                if !was_busy {
+                    let prev_start = crate::FOD_PRESS_START_MS.load(Ordering::Acquire);
+                    if prev_start == 0 || now_ms.saturating_sub(prev_start) > 1500 {
+                        crate::FOD_PRESS_START_MS.store(now_ms, Ordering::Release);
+                    }
+                    crate::FOD_GUARD_WROTE_IN_MODE2.store(false, Ordering::Release);
+                    last_down_logged = None;
+                }
+                crate::FOD_RELEASE_MS.store(now_ms, Ordering::Release);
                 zero_streak = 0;
-            } else if was_busy {
-                // Authoritative post-SOFOD restore using current_aod_bl() (no stale mid-ramp latch & <10ms dip recovery)
-                let desired = crate::current_aod_bl();
+
+                // Active FOD-down hold: counter Classic AOD dip (8) and Seamless AOD spike (231)
+                // during mode:1->mode:2 without blocking on fod_panel_busy() or spamming writes.
+                let unlocked = crate::FOD_AUTH_UNLOCKED.load(Ordering::Acquire);
+                if !unlocked && st_now != "1" && (live_aod_now || mode2_hold) {
+                    let target = crate::fod_hold_target_bl();
+                    let in_mode2 = st_now == "2";
+                    let press_start = crate::FOD_PRESS_START_MS.load(Ordering::Acquire);
+                    let since_press_ms = if press_start != 0 {
+                        now_ms.saturating_sub(press_start)
+                    } else {
+                        0
+                    };
+                    if let Some(cur) = crate::read_backlight() {
+                        match crate::evaluate_fod_bl_action(
+                            cur,
+                            target,
+                            in_mode2,
+                            true,
+                            unlocked,
+                            since_press_ms,
+                            0,
+                        ) {
+                            crate::FodBlAction::HoldDip(t) => {
+                                if crate::write_panel_fod_guard(t) {
+                                    if in_mode2 {
+                                        crate::FOD_GUARD_WROTE_IN_MODE2
+                                            .store(true, Ordering::Release);
+                                    }
+                                    if last_down_logged != Some((cur, in_mode2)) {
+                                        crate::klog(&format!(
+                                            "FOD_BL_GUARD: held FOD-down dip {cur}->{t} (+{since_press_ms}ms, st={st_now})"
+                                        ));
+                                        last_down_logged = Some((cur, in_mode2));
+                                    }
+                                }
+                            }
+                            crate::FodBlAction::ClampSpike(t) => {
+                                if crate::write_panel_fod_guard(t) {
+                                    if in_mode2 {
+                                        crate::FOD_GUARD_WROTE_IN_MODE2
+                                            .store(true, Ordering::Release);
+                                    }
+                                    if last_down_logged != Some((cur, in_mode2)) {
+                                        crate::klog(&format!(
+                                            "FOD_BL_GUARD: clamped FOD-down spike {cur}->{t} (+{since_press_ms}ms, st={st_now})"
+                                        ));
+                                        last_down_logged = Some((cur, in_mode2));
+                                    }
+                                }
+                            }
+                            crate::FodBlAction::SmoothSettle(_) | crate::FodBlAction::None => {}
+                        }
+                    }
+                }
+            } else if was_busy || mode2_hold {
+                // Immediate post-SOFOD restore (no 120ms fod_panel_busy dead-zone)
+                last_down_logged = None;
+                let desired = crate::fod_hold_target_bl();
                 let mut elapsed_ms: u64 = 0;
                 let mut stable_hits: u8 = 0;
                 let mut last_logged_cur: Option<u32> = None;
                 for delay_ms in [
-                    0u64, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 30, 50, 80, 120, 180, 220,
+                    0u64, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 10, 10, 10, 10, 20, 30, 50, 80, 120,
+                    180,
                 ] {
                     if delay_ms > 0 {
                         thread::sleep(Duration::from_millis(delay_ms));
                         elapsed_ms += delay_ms;
                     }
-                    let still_down =
-                        std::fs::read_to_string("/sys/class/touch/touch_dev/fod_press_status")
-                            .map(|v| {
-                                let t = v.trim();
-                                !t.is_empty() && t != "0"
-                            })
-                            .unwrap_or(false)
-                            || crate::FOD_TOUCH_ACTIVE.load(Ordering::Acquire);
-                    if !crate::aod_als_oneshot::LIVE_AOD_ACTIVE.load(Ordering::Acquire)
-                        || still_down
-                        || current_screen_state() == "2"
+                    let still_down = crate::is_fod_press_sysfs_down()
+                        || crate::FOD_TOUCH_ACTIVE.load(Ordering::Acquire);
+                    let unlocked = crate::FOD_AUTH_UNLOCKED.load(Ordering::Acquire);
+                    let st = current_screen_state();
+                    if unlocked || still_down || st == "1" {
+                        if unlocked || st == "1" {
+                            crate::FOD_MODE2_HOLD_ACTIVE.store(false, Ordering::Release);
+                        }
+                        break;
+                    }
+                    let in_mode2 = st == "2";
+                    if in_mode2 {
+                        let rel = crate::FOD_RELEASE_MS.load(Ordering::Acquire);
+                        let within_grace =
+                            rel != 0 && crate::monotonic_ms().saturating_sub(rel) <= 400;
+                        if !crate::FOD_MODE2_HOLD_ACTIVE.load(Ordering::Acquire) || !within_grace {
+                            crate::FOD_MODE2_HOLD_ACTIVE.store(false, Ordering::Release);
+                            break;
+                        }
+                    } else if !crate::aod_als_oneshot::LIVE_AOD_ACTIVE.load(Ordering::Acquire)
+                        && !crate::FOD_MODE2_HOLD_ACTIVE.load(Ordering::Acquire)
                     {
                         break;
                     }
-                    let target = crate::current_aod_bl().max(desired.min(38));
+
+                    let target = crate::fod_hold_target_bl().max(desired.min(38));
+                    let press_start = crate::FOD_PRESS_START_MS.load(Ordering::Acquire);
+                    let since_press_ms = if press_start != 0 {
+                        crate::monotonic_ms().saturating_sub(press_start)
+                    } else {
+                        elapsed_ms
+                    };
                     if let Some(cur) = crate::read_backlight() {
-                        if cur == 0 || (cur < target && (target - cur) >= 8) {
-                            stable_hits = 0;
-                            let _ = crate::write_panel_raw(target);
-                            if last_logged_cur != Some(cur) {
-                                crate::klog(&format!(
-                                    "FOD_BL_GUARD: restored post-FOD dip {cur}->{target} (+{elapsed_ms}ms)"
-                                ));
-                                last_logged_cur = Some(cur);
+                        match crate::evaluate_fod_bl_action(
+                            cur,
+                            target,
+                            in_mode2,
+                            false,
+                            unlocked,
+                            since_press_ms,
+                            elapsed_ms,
+                        ) {
+                            crate::FodBlAction::HoldDip(t) => {
+                                stable_hits = 0;
+                                if crate::write_panel_fod_guard(t) {
+                                    if in_mode2 {
+                                        crate::FOD_GUARD_WROTE_IN_MODE2
+                                            .store(true, Ordering::Release);
+                                    }
+                                    if last_logged_cur != Some(cur) {
+                                        crate::klog(&format!(
+                                            "FOD_BL_GUARD: restored post-FOD dip {cur}->{t} (+{elapsed_ms}ms, st={st})"
+                                        ));
+                                        last_logged_cur = Some(cur);
+                                    }
+                                }
                             }
-                        } else if cur > target && (cur - target) >= 15 && elapsed_ms >= 30 {
-                            stable_hits = 0;
-                            smooth_apply_aod_bl(target);
-                            crate::klog(&format!(
-                                "FOD_BL_GUARD: settled post-FOD {cur}->{target} (+{elapsed_ms}ms)"
-                            ));
-                            last_logged_cur = Some(cur);
-                        } else if cur != crate::FP_BL {
-                            stable_hits = stable_hits.saturating_add(1);
-                            if elapsed_ms >= 350 && stable_hits >= 3 {
-                                break;
+                            crate::FodBlAction::ClampSpike(t) => {
+                                stable_hits = 0;
+                                if crate::write_panel_fod_guard(t) {
+                                    if in_mode2 {
+                                        crate::FOD_GUARD_WROTE_IN_MODE2
+                                            .store(true, Ordering::Release);
+                                    }
+                                    if last_logged_cur != Some(cur) {
+                                        crate::klog(&format!(
+                                            "FOD_BL_GUARD: clamped post-FOD spike {cur}->{t} (+{elapsed_ms}ms, st={st})"
+                                        ));
+                                        last_logged_cur = Some(cur);
+                                    }
+                                }
+                            }
+                            crate::FodBlAction::SmoothSettle(t) => {
+                                stable_hits = 0;
+                                if crate::fod_panel_busy() {
+                                    if crate::write_panel_fod_guard(t)
+                                        && last_logged_cur != Some(cur)
+                                    {
+                                        crate::klog(&format!(
+                                            "FOD_BL_GUARD: clamped post-FOD {cur}->{t} (+{elapsed_ms}ms, st={st})"
+                                        ));
+                                        last_logged_cur = Some(cur);
+                                    }
+                                } else {
+                                    smooth_apply_aod_bl(t);
+                                    if last_logged_cur != Some(cur) {
+                                        crate::klog(&format!(
+                                            "FOD_BL_GUARD: settled post-FOD {cur}->{t} (+{elapsed_ms}ms, st={st})"
+                                        ));
+                                        last_logged_cur = Some(cur);
+                                    }
+                                }
+                            }
+                            crate::FodBlAction::None => {
+                                if !in_mode2 && cur != crate::FP_BL {
+                                    stable_hits = stable_hits.saturating_add(1);
+                                    if elapsed_ms >= 350 && stable_hits >= 3 {
+                                        crate::FOD_MODE2_HOLD_ACTIVE
+                                            .store(false, Ordering::Release);
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
                 }
+                let st_after = current_screen_state();
+                if st_after != "2" {
+                    crate::FOD_MODE2_HOLD_ACTIVE.store(false, Ordering::Release);
+                }
                 zero_streak = 0;
             } else {
                 if let Some(cur) = crate::read_backlight() {
-                    let st = current_screen_state();
+                    let st = st_now;
                     if cur == 0 && (st == "3" || st == "4") {
                         zero_streak = zero_streak.saturating_add(1);
                         let enter_ms = crate::DOZE_ENTER_MS.load(Ordering::Acquire);
                         let settled =
-                            enter_ms == 0 || crate::monotonic_ms().saturating_sub(enter_ms) >= 1800;
+                            enter_ms == 0 || crate::monotonic_ms().saturating_sub(enter_ms) >= 550;
                         if settled
-                            && zero_streak >= 5
+                            && zero_streak >= 3
                             && crate::read_power_state().permits_panel_override()
                         {
                             let target = crate::current_aod_bl();
-                            let _ = crate::write_panel_raw(target);
-                            crate::klog(&format!(
-                                "AOD_BLACK_RESCUE: confirmed stuck-0 restored 0->{target}"
-                            ));
+                            if crate::write_panel_raw(target) {
+                                crate::klog(&format!(
+                                    "AOD_BLACK_RESCUE: confirmed stuck-0 restored 0->{target}"
+                                ));
+                            }
                             zero_streak = 0;
-                            thread::sleep(Duration::from_secs(2));
+                            thread::sleep(Duration::from_millis(600));
                         }
                     } else {
                         zero_streak = 0;
-                        if cur >= 38 && (st == "3" || st == "4") {
+                        if cur >= 38
+                            && (st == "3" || st == "4")
+                            && crate::PANEL_GLIDE_LOCK.try_lock().is_ok()
+                        {
                             let clamped = cur.clamp(38, 1550);
-                            crate::LAST_PRE_FOD_BL.store(clamped, Ordering::Release);
+                            let prev = crate::LAST_PRE_FOD_BL.swap(clamped, Ordering::AcqRel);
+                            if prev != clamped {
+                                crate::sync_doze_bl_prop(clamped);
+                            }
                         }
                     }
                 }
@@ -1094,8 +1356,10 @@ mod direct_als {
             static IDLE_DIP_STREAK: std::sync::atomic::AtomicU8 =
                 std::sync::atomic::AtomicU8::new(0);
             let live_aod = crate::aod_als_oneshot::LIVE_AOD_ACTIVE.load(Ordering::Acquire);
+            let hold_still_active = crate::FOD_MODE2_HOLD_ACTIVE.load(Ordering::Acquire);
             if !busy
                 && !was_busy
+                && !hold_still_active
                 && live_aod
                 && current_screen_state() != "2"
                 && crate::read_power_state().permits_panel_override()
@@ -1128,8 +1392,8 @@ mod direct_als {
             }
 
             was_busy = busy;
-            thread::sleep(Duration::from_millis(if busy {
-                10
+            thread::sleep(Duration::from_millis(if busy || hold_still_active {
+                4
             } else if live_aod {
                 35
             } else {
@@ -1953,7 +2217,7 @@ fn spawn_screen_state_watcher() {
     }
 
     thread::spawn(|| {
-        let prop_name = b"debug.tracing.screen_state ";
+        let prop_name = b"debug.tracing.screen_state\0";
         let mut pi: *const c_void = std::ptr::null();
         let mut serial: u32 = 0;
         let mut prev_state = String::new();
@@ -1990,14 +2254,21 @@ fn spawn_screen_state_watcher() {
                 if cur != prev_state {
                     let from_off = prev_state == "1" || prev_state.is_empty();
                     if cur == "3" {
+                        FOD_AUTH_UNLOCKED.store(false, Ordering::Release);
+                        FOD_GUARD_WROTE_IN_MODE2.store(false, Ordering::Release);
                         DOZE_ENTER_MS.store(monotonic_ms(), Ordering::Release);
                         let _ = refresh_wallpaper_aod_flag();
-                        if !FP_ONLY_STATE_ATOMIC.load(Ordering::Acquire) && is_aod_master_enabled()
-                        {
+                        let aod_master = is_aod_master_enabled();
+                        if from_off && aod_master && FP_ONLY_STATE_ATOMIC.load(Ordering::Acquire) {
+                            FP_ONLY_STATE_ATOMIC.store(false, Ordering::Release);
+                        }
+                        if !FP_ONLY_STATE_ATOMIC.load(Ordering::Acquire) && aod_master {
                             set_live_aod_active(true);
                             trigger_doze_entry_once(from_off, "prop:DOZE");
                         }
                     } else if cur == "4" {
+                        FOD_AUTH_UNLOCKED.store(false, Ordering::Release);
+                        FOD_GUARD_WROTE_IN_MODE2.store(false, Ordering::Release);
                         if !FP_ONLY_STATE_ATOMIC.load(Ordering::Acquire) && is_aod_master_enabled()
                         {
                             set_live_aod_active(true);
@@ -2022,13 +2293,64 @@ fn spawn_screen_state_watcher() {
                             });
                         }
                     } else if cur == "1" {
+                        FOD_AUTH_UNLOCKED.store(false, Ordering::Release);
+                        FOD_MODE2_HOLD_ACTIVE.store(false, Ordering::Release);
+                        FOD_GUARD_WROTE_IN_MODE2.store(false, Ordering::Release);
                         set_live_aod_active(false);
                         FOD_TOUCH_ACTIVE.store(false, Ordering::Release);
                     } else if cur == "2" {
-                        set_live_aod_active(false);
-                        PANORAMIC_NATIVE_BL.store(0, Ordering::Release);
-                        WALLPAPER_AOD_ACTIVE.store(false, Ordering::Release);
-                        FOD_TOUCH_ACTIVE.store(false, Ordering::Release);
+                        let now = monotonic_ms();
+                        let came_from_doze = prev_state == "3" || prev_state == "4";
+                        let rel = FOD_RELEASE_MS.load(Ordering::Acquire);
+                        let recent_fod = rel != 0 && now.saturating_sub(rel) < 250;
+                        let fod_down =
+                            is_fod_press_sysfs_down() || FOD_TOUCH_ACTIVE.load(Ordering::Acquire);
+                        let sofod_mode2 = came_from_doze
+                            && !FP_ONLY_STATE_ATOMIC.load(Ordering::Acquire)
+                            && !FOD_AUTH_UNLOCKED.load(Ordering::Acquire)
+                            && (fod_down || recent_fod);
+
+                        if sofod_mode2 {
+                            FOD_MODE2_HOLD_START_MS.store(now, Ordering::Release);
+                            let prev_press = FOD_PRESS_START_MS.load(Ordering::Acquire);
+                            if prev_press == 0 || now.saturating_sub(prev_press) > 1500 {
+                                FOD_PRESS_START_MS.store(now, Ordering::Release);
+                            }
+                            FOD_MODE2_HOLD_ACTIVE.store(true, Ordering::Release);
+                            // Pause background ALS/fade glides while keeping FOD_BL_GUARD active
+                            set_live_aod_active(false);
+                            let target = fod_hold_target_bl();
+                            if let Some(cur_bl) = read_backlight() {
+                                match evaluate_fod_bl_action(
+                                    cur_bl, target, true, fod_down, false, 0, 0,
+                                ) {
+                                    FodBlAction::HoldDip(t) => {
+                                        if write_panel_fod_guard(t) {
+                                            FOD_GUARD_WROTE_IN_MODE2.store(true, Ordering::Release);
+                                            klog(&format!(
+                                                "FOD_BL_GUARD: instant mode2 dip hold {cur_bl}->{t}"
+                                            ));
+                                        }
+                                    }
+                                    FodBlAction::ClampSpike(t) => {
+                                        if write_panel_fod_guard(t) {
+                                            FOD_GUARD_WROTE_IN_MODE2.store(true, Ordering::Release);
+                                            klog(&format!(
+                                                "FOD_BL_GUARD: instant mode2 spike clamp {cur_bl}->{t}"
+                                            ));
+                                        }
+                                    }
+                                    FodBlAction::SmoothSettle(_) | FodBlAction::None => {}
+                                }
+                            }
+                            direct_als::wake_fod_bl_guard();
+                        } else {
+                            FOD_MODE2_HOLD_ACTIVE.store(false, Ordering::Release);
+                            set_live_aod_active(false);
+                            PANORAMIC_NATIVE_BL.store(0, Ordering::Release);
+                            WALLPAPER_AOD_ACTIVE.store(false, Ordering::Release);
+                            FOD_TOUCH_ACTIVE.store(false, Ordering::Release);
+                        }
                     }
                     prev_state = cur;
                 }
@@ -2389,6 +2711,20 @@ fn write_panel_raw(value: u32) -> bool {
     false
 }
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn write_panel_fod_guard(value: u32) -> bool {
+    if FOD_AUTH_UNLOCKED.load(Ordering::Acquire) {
+        return false;
+    }
+    if let Ok(mut f) = OpenOptions::new().write(true).open(BL) {
+        if write!(f, "{value}").is_ok() {
+            LAST_PANEL_OVERRIDE.store(value, Ordering::Release);
+            return true;
+        }
+    }
+    false
+}
+
 fn fade_out_aod_backlight(ticket: u64, is_workshop: bool) {
     let start_bl = match read_backlight() {
         Some(v) if v > 0 => v,
@@ -2497,7 +2833,12 @@ fn ensure_aod_backlight_settled(ticket: u64, from_off: bool) {
     // value like 4/231) to the dynamic target without abrupt jumps.
     let start = Instant::now();
     let entry_ms = monotonic_ms();
-    if !read_power_state().permits_panel_override() {
+    let mut pstate = read_power_state();
+    if matches!(pstate, PowerState::Unknown) {
+        thread::sleep(Duration::from_millis(60));
+        pstate = read_power_state();
+    }
+    if !pstate.permits_panel_override() {
         return;
     }
 
@@ -2551,6 +2892,8 @@ fn ensure_aod_backlight_settled(ticket: u64, from_off: bool) {
         klog(&format!(
             "AOD_FADE_IN_COMMITTED: smooth OFF->DOZE dynamic ramp 1->{target} completed"
         ));
+        LAST_PRE_FOD_BL.store(target.clamp(38, 1550), Ordering::Release);
+        sync_doze_bl_prop(target);
         // Guard against late kernel panel_doze_enable (~470ms) zeroing the panel after fade-in
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(380));
@@ -3230,14 +3573,35 @@ fn main() {
             }
 
             FP_ONLY_STATE_ATOMIC.store(fp_only_phase, Ordering::Release);
-            if line.contains("setLocalHBM set local hbm:2")
+            if line.contains("PHYSICAL FOD DOWN")
+                || line.contains("setLocalHBM set local hbm:2")
                 || line.contains("showUdfpsOverlay reason=8")
                 || line.contains("ALG_A: finger down")
             {
-                FOD_TOUCH_ACTIVE.store(true, Ordering::Release);
+                let was_active = FOD_TOUCH_ACTIVE.swap(true, Ordering::AcqRel);
+                let now = monotonic_ms();
+                if !was_active {
+                    let prev_start = FOD_PRESS_START_MS.load(Ordering::Acquire);
+                    if prev_start == 0 || now.saturating_sub(prev_start) > 1500 {
+                        FOD_PRESS_START_MS.store(now, Ordering::Release);
+                    }
+                    FOD_GUARD_WROTE_IN_MODE2.store(false, Ordering::Release);
+                }
+                FOD_RELEASE_MS.store(now, Ordering::Release);
+                let st = read_screen_state();
+                if !fp_only_phase
+                    && !FOD_AUTH_UNLOCKED.load(Ordering::Acquire)
+                    && (st == "3" || st == "4" || is_live_aod_active())
+                {
+                    FOD_MODE2_HOLD_START_MS.store(now, Ordering::Release);
+                    FOD_MODE2_HOLD_ACTIVE.store(true, Ordering::Release);
+                    #[cfg(target_os = "android")]
+                    direct_als::wake_fod_bl_guard();
+                }
                 let _ = invalidate_panel_writes();
             }
-            if line.contains("setLocalHBM set local hbm:0")
+            if line.contains("PHYSICAL FOD UP")
+                || line.contains("setLocalHBM set local hbm:0")
                 || line.contains("showUdfpsOverlay reason=9")
                 || line.contains("ALG_A: finger up")
             {
@@ -3268,14 +3632,39 @@ fn main() {
                 thread::spawn(move || ensure_aod_backlight_settled(ticket, false));
             }
 
-            // On a real successful fingerprint unlock, let FOD/HWC finish its
-            // illumination release, then adopt the native framework backlight
-            // without writing a value to the panel.
+            // On a real successful fingerprint unlock, immediately release FOD_BL_GUARD
+            // so ColorOS/HWC owns the unlock brightness ramp cleanly, then adopt the
+            // native framework backlight.
             if line.contains("FingerprintAuthenticationClient")
                 && line.contains("onAuthenticated(true)")
             {
-                thread::spawn(|| {
-                    thread::sleep(Duration::from_millis(900));
+                FOD_AUTH_UNLOCKED.store(true, Ordering::Release);
+                FOD_MODE2_HOLD_ACTIVE.store(false, Ordering::Release);
+                display_awake = true;
+                let wrote_in_mode2 = FOD_GUARD_WROTE_IN_MODE2.swap(false, Ordering::AcqRel);
+                thread::spawn(move || {
+                    if wrote_in_mode2 {
+                        thread::sleep(Duration::from_millis(180));
+                        if matches!(read_power_state(), PowerState::Awake) {
+                            let previous_override = LAST_PANEL_OVERRIDE.load(Ordering::Acquire);
+                            let saved = LAST_FRAMEWORK_BACKLIGHT.load(Ordering::Acquire);
+                            if should_restore_panel_backlight(
+                                read_backlight(),
+                                previous_override,
+                                saved,
+                            ) {
+                                if let Ok(mut file) = OpenOptions::new().write(true).open(BL) {
+                                    if write!(file, "{saved}").is_ok() {
+                                        LAST_PANEL_OVERRIDE
+                                            .store(NO_PANEL_OVERRIDE, Ordering::Release);
+                                        klog(&format!("fingerprint success -> restored framework backlight={saved} after mode2 FOD hold={previous_override}"));
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(if wrote_in_mode2 { 720 } else { 900 }));
                     if !matches!(read_power_state(), PowerState::Awake) {
                         return;
                     }
@@ -3293,13 +3682,22 @@ fn main() {
 
             if line.contains("PowerManagerService: Going to sleep due to sleep_fingerprint") {
                 fingerprint_wake_pending = false;
+                FOD_AUTH_UNLOCKED.store(false, Ordering::Release);
+                FOD_GUARD_WROTE_IN_MODE2.store(false, Ordering::Release);
             }
 
             if line.contains("PowerManagerService: Going to sleep")
                 || line.contains("onStartedGoingToSleep")
             {
+                FOD_AUTH_UNLOCKED.store(false, Ordering::Release);
+                FOD_GUARD_WROTE_IN_MODE2.store(false, Ordering::Release);
                 if display_awake {
                     remember_framework_backlight();
+                    // Sync debug.nees.aod.doze_bl right as the screen goes to sleep so the upcoming
+                    // OFF->DOZE frame in oplus-services.jar uses fresh ambient brightness rather
+                    // than a stale value from a previous AOD session (fixes Full-Screen AOD shift).
+                    let sleep_bl = current_aod_bl();
+                    thread::spawn(move || sync_doze_bl_prop(sleep_bl));
                     // Only the initial Awake -> Sleep transition cancels a prior wake restore.
                     // Late onStartedGoingToSleep logs after ON->DOZE must not cancel DOZE settle.
                     invalidate_panel_writes();
@@ -3318,7 +3716,16 @@ fn main() {
             let non_fingerprint_wake = line.contains("Waking up from")
                 && !line.contains("android.service.fingerprint:WAKEUP");
             if screen_became_on || non_fingerprint_wake {
-                let skip_panel_restore = fingerprint_wake_pending;
+                let sofod_transition = !non_fingerprint_wake
+                    && (is_fod_press_sysfs_down()
+                        || FOD_TOUCH_ACTIVE.load(Ordering::Acquire)
+                        || FOD_MODE2_HOLD_ACTIVE.load(Ordering::Acquire));
+                if non_fingerprint_wake || !sofod_transition {
+                    FOD_AUTH_UNLOCKED.store(true, Ordering::Release);
+                    FOD_MODE2_HOLD_ACTIVE.store(false, Ordering::Release);
+                    FOD_GUARD_WROTE_IN_MODE2.store(false, Ordering::Release);
+                }
+                let skip_panel_restore = fingerprint_wake_pending || sofod_transition;
                 let restore_ticket = invalidate_panel_writes();
                 NOTIFICATION_AOD_RETRY_GENERATION.fetch_add(1, Ordering::AcqRel);
                 NOTIFICATION_AOD_RETRY_PENDING.store(0, Ordering::Release);
@@ -3327,7 +3734,12 @@ fn main() {
                 NOTIFICATION_AOD_ACTIVE.store(0, Ordering::Release);
                 NOTIFICATION_AOD_REHIDE.store(0, Ordering::Release);
                 set_live_aod_active(false);
-                display_awake = true;
+                if sofod_transition {
+                    #[cfg(target_os = "android")]
+                    direct_als::wake_fod_bl_guard();
+                } else {
+                    display_awake = true;
+                }
                 settings_put_async("rodin_aod_energy_hidden", "0");
                 if skip_panel_restore {
                     klog("fingerprint wake -> skipped NEES brightness restore; ColorOS/FOD retains panel ownership");
@@ -3441,9 +3853,17 @@ fn main() {
                     trigger_aod_als_oneshot();
                     tap_clock_active = true;
                     fp_only_phase = false;
+                    FP_ONLY_STATE_ATOMIC.store(false, Ordering::Release);
                     pending_energy_hide = false;
                     energy_hide_active = false;
                     fp_panel_allowed = true;
+                    let st_now = read_screen_state();
+                    if st_now == "3" || st_now == "4" {
+                        // Display is still in DOZE (e.g. post-fade-out at bl=0 before DOZE->OFF):
+                        // no OFF->DOZE transition will fire, so ramp from 0 immediately.
+                        set_live_aod_active(true);
+                        trigger_doze_entry_once(true, "tap:in_doze");
+                    }
                     thread::spawn(|| {
                         if request_coloros_aod_show() {
                             klog("HARDWARE_TAP_AOD_CONTENT_WAKE: requested stock WAKEUP_TIME after accepted hardware tap; user AOD switches unchanged");
@@ -3452,8 +3872,9 @@ fn main() {
                 }
             }
 
-            // Track ambient lux (RodinSensorCompat front/AOD/1-shot wake ALS + ColorOS panoramic)
-            // 1-shot wake samples are taken at bl=0 (no screen leakage) so they apply immediately.
+            // Track ambient lux from RodinSensorCompat front/AOD/1-shot wake ALS only.
+            // Do NOT parse ColorOS brightnessSensorListenerForPanoramicAOD (reports bogus 0.0 lux
+            // in DOZE and fights aod_als_oneshot in Full-Screen AOD).
             let mut sampled_lux: Option<f32> = None;
             let is_aod_als_sample =
                 line.contains("RodinSensorCompat") && line.contains("synthesized AOD ALS lux=");
@@ -3461,33 +3882,43 @@ fn main() {
                 && (line.contains("synthesized front ALS lux=") || is_aod_als_sample)
             {
                 sampled_lux = parse_f32_after(&line, "lux=");
-            } else if line
-                .contains("OplusAODLightController-->brightnessSensorListenerForPanoramicAOD")
-            {
-                sampled_lux = parse_f32_after(&line, "sensor lightValue=");
             }
             if let Some(lux) = sampled_lux {
-                let accept_sample = if is_aod_als_sample {
-                    consecutive_dark_lux = if lux <= 1.0 { 2 } else { 0 };
-                    true
-                } else if lux <= 1.0 {
-                    consecutive_dark_lux = consecutive_dark_lux.saturating_add(1);
-                    consecutive_dark_lux >= 2
-                } else {
-                    consecutive_dark_lux = 0;
-                    true
-                };
-                if accept_sample {
-                    let new_bl = lux_to_aod_bl(lux);
-                    DYNAMIC_AOD_BL.store(new_bl, Ordering::Release);
+                if !fod_panel_busy() && !FOD_MODE2_HOLD_ACTIVE.load(Ordering::Acquire) {
+                    let accept_sample = if is_aod_als_sample {
+                        consecutive_dark_lux = if lux <= 1.0 { 2 } else { 0 };
+                        true
+                    } else if lux <= 1.0 {
+                        consecutive_dark_lux = consecutive_dark_lux.saturating_add(1);
+                        consecutive_dark_lux >= 2
+                    } else {
+                        consecutive_dark_lux = 0;
+                        true
+                    };
+                    if accept_sample {
+                        let new_bl = lux_to_aod_bl(lux);
+                        let prev_bl = DYNAMIC_AOD_BL.swap(new_bl, Ordering::AcqRel);
+                        if (new_bl as i32 - prev_bl as i32).abs() >= 6 {
+                            thread::spawn(move || sync_doze_bl_prop(new_bl));
+                        }
+                    }
                 }
             }
 
             // 1. DOZE ENTRY (Normal AOD clock start — debounced with prop watcher)
-            if line.contains("setScreenState changed:") && line.contains("->DOZE") && !fp_only_phase
-            {
+            if line.contains("setScreenState changed:") && line.contains("->DOZE") {
                 let from_off = line.contains("OFF->DOZE");
-                trigger_doze_entry_once(from_off, "logcat:DOZE");
+                if from_off && fp_only_phase && !pending_energy_hide && is_aod_master_enabled() {
+                    // System woke display from OFF->DOZE while AOD is enabled (e.g. Classic AOD
+                    // after 10s energy hide): clear stale fp_only_phase so brightness ramps from 0.
+                    energy_hide_active = false;
+                    fp_only_phase = false;
+                    FP_ONLY_STATE_ATOMIC.store(false, Ordering::Release);
+                    klog("AOD_DOZE_RECOVERY: cleared stale fp_only_phase on OFF->DOZE");
+                }
+                if !fp_only_phase {
+                    trigger_doze_entry_once(from_off, "logcat:DOZE");
+                }
             }
 
             // 1B. POCKET / FACE-DOWN PROXIMITY HIDE & RESUME + DT2W RESTORE
@@ -3680,10 +4111,18 @@ fn main() {
                 let _ = invalidate_panel_writes();
                 tap_clock_active = true;
                 fp_only_phase = false;
+                FP_ONLY_STATE_ATOMIC.store(false, Ordering::Release);
                 pending_energy_hide = false;
                 energy_hide_active = false;
                 fp_panel_allowed = true;
                 settings_put_async("rodin_aod_energy_hidden", "0");
+                let st_now = read_screen_state();
+                if st_now == "3" || st_now == "4" {
+                    // Display stayed in DOZE at bl=0 after energy-saving fade-out:
+                    // restore dynamic brightness immediately without waiting for OFF->DOZE.
+                    set_live_aod_active(true);
+                    trigger_doze_entry_once(true, "pickup:in_doze");
+                }
                 klog("PICKUP_AOD_CONTENT_WAKE: restored AOD phase on raise-to-wake; skipped FP_BL=100");
             }
 
@@ -3827,5 +4266,63 @@ mod panel_restore_tests {
             NO_PANEL_OVERRIDE,
             72
         ));
+    }
+
+    #[test]
+    fn fod_bl_guard_holds_classic_aod_dip_in_mode2_and_doze() {
+        use super::{evaluate_fod_bl_action, FodBlAction};
+        // Classic AOD drop to 8 during mode:1->mode:2 while finger is down
+        assert_eq!(
+            evaluate_fod_bl_action(8, 151, true, true, false, 20, 0),
+            FodBlAction::HoldDip(151)
+        );
+        // Dark room minimum AOD target (38) drop to 8
+        assert_eq!(
+            evaluate_fod_bl_action(8, 38, true, true, false, 20, 0),
+            FodBlAction::HoldDip(38)
+        );
+        // Post-lift dip to 8 in DOZE
+        assert_eq!(
+            evaluate_fod_bl_action(8, 151, false, false, false, 200, 5),
+            FodBlAction::HoldDip(151)
+        );
+    }
+
+    #[test]
+    fn fod_bl_guard_clamps_seamless_aod_231_spike_without_blocking_unlock() {
+        use super::{evaluate_fod_bl_action, FodBlAction};
+        // Seamless AOD HWC jump to 231 right at mode:1->mode:2 while finger is down
+        assert_eq!(
+            evaluate_fod_bl_action(231, 90, true, true, false, 30, 0),
+            FodBlAction::ClampSpike(90)
+        );
+        // High normal screen-on brightness during mode:2 must never be clamped
+        assert_eq!(
+            evaluate_fod_bl_action(442, 90, true, true, false, 30, 0),
+            FodBlAction::None
+        );
+        // After 150ms in mode:2 (auth completion window), do not clamp upward brightness
+        assert_eq!(
+            evaluate_fod_bl_action(231, 90, true, true, false, 180, 0),
+            FodBlAction::None
+        );
+        // Once authenticated/unlocked, never intervene
+        assert_eq!(
+            evaluate_fod_bl_action(8, 151, true, true, true, 20, 0),
+            FodBlAction::None
+        );
+        assert_eq!(
+            evaluate_fod_bl_action(231, 90, true, true, true, 20, 0),
+            FodBlAction::None
+        );
+        // Back in DOZE after lift: fast spike clamps immediately, later overshoot glides smoothly
+        assert_eq!(
+            evaluate_fod_bl_action(231, 90, false, false, false, 240, 15),
+            FodBlAction::ClampSpike(90)
+        );
+        assert_eq!(
+            evaluate_fod_bl_action(231, 90, false, false, false, 350, 120),
+            FodBlAction::SmoothSettle(90)
+        );
     }
 }
