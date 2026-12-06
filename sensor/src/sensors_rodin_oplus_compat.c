@@ -294,6 +294,43 @@ static int64_t g_last_aod_lux_ts;
 static float g_last_lux = -1.0f;
 static int64_t g_last_lux_report_ts;
 
+/* Front ALS smoothing & anti-drop filter state */
+#define ALS_MEDIAN_WIN 5
+static float g_als_win[ALS_MEDIAN_WIN];
+static int g_als_win_count;
+static int g_als_win_idx;
+static float g_als_ema_lux = -1.0f;
+static int g_als_dark_streak;
+
+static float als_median_push(float v) {
+    g_als_win[g_als_win_idx] = v;
+    g_als_win_idx = (g_als_win_idx + 1) % ALS_MEDIAN_WIN;
+    if (g_als_win_count < ALS_MEDIAN_WIN) g_als_win_count++;
+
+    float tmp[ALS_MEDIAN_WIN];
+    int n = g_als_win_count;
+    for (int i = 0; i < n; ++i) tmp[i] = g_als_win[i];
+    for (int i = 1; i < n; ++i) {
+        float key = tmp[i];
+        int j = i - 1;
+        while (j >= 0 && tmp[j] > key) {
+            tmp[j + 1] = tmp[j];
+            --j;
+        }
+        tmp[j + 1] = key;
+    }
+    return tmp[n / 2];
+}
+
+static void als_filter_reset(void) {
+    g_last_lux = -1.0f;
+    g_last_lux_report_ts = 0;
+    g_als_win_count = 0;
+    g_als_win_idx = 0;
+    g_als_ema_lux = -1.0f;
+    g_als_dark_streak = 0;
+}
+
 static sensors_event_t *g_scratch;
 static size_t g_scratch_cap;
 
@@ -1150,8 +1187,7 @@ static int compat_activate(
     if (g_als_handle >= 0 && handle == g_als_handle) {
         pthread_mutex_lock(&g_lock);
         g_als_enabled = enabled;
-        if (enabled)
-            g_last_lux = -1.0f;
+        als_filter_reset();
         LOGI("activate front ALS handle=%d enabled=%d (raw_handle=%d)",
              g_als_handle, enabled, g_als_raw_handle);
         int r1 = g_orig_activate(dev, g_als_handle, enabled);
@@ -1743,12 +1779,46 @@ static int compat_poll(
 
             if (g_als_enabled) {
                 int64_t now_ts = ev.timestamp;
-                float diff = fabsf(lux - g_last_lux);
-                if (g_last_lux < 0.0f || diff >= 1.0f || (diff / (g_last_lux + 0.1f) >= 0.05f) ||
-                    (lux == 0.0f && g_last_lux > 0.0f) ||
-                    (now_ts - g_last_lux_report_ts >= 1000000000LL)) {
+                float med_lux = als_median_push(lux);
+                float filtered_lux = med_lux;
 
-                    g_last_lux = lux;
+                if (g_als_ema_lux < 0.0f) {
+                    /* First sample after screen-on: respond immediately. */
+                    g_als_ema_lux = med_lux;
+                    g_als_dark_streak = 0;
+                    filtered_lux = med_lux;
+                } else {
+                    /* Reject sudden deep drops (e.g. dark status bar or brief shadow over
+                     * top-bezel ALS while backlight is high) unless sustained for >= 4 samples. */
+                    int is_steep_drop = (g_als_ema_lux >= 8.0f && med_lux < g_als_ema_lux * 0.25f);
+                    if (is_steep_drop && g_als_dark_streak < 4) {
+                        g_als_dark_streak++;
+                        filtered_lux = g_als_ema_lux;
+                    } else {
+                        if (!is_steep_drop) {
+                            g_als_dark_streak = 0;
+                        }
+                        /* Smooth asymmetric EMA: gentle darkening, responsive brightening. */
+                        float alpha = (med_lux > g_als_ema_lux) ? 0.22f : 0.10f;
+                        g_als_ema_lux = g_als_ema_lux + alpha * (med_lux - g_als_ema_lux);
+                        if (med_lux == 0.0f && g_als_ema_lux < 0.5f && g_als_dark_streak >= 4) {
+                            g_als_ema_lux = 0.0f;
+                        }
+                        filtered_lux = g_als_ema_lux;
+                    }
+                }
+
+                float diff = fabsf(filtered_lux - g_last_lux);
+                int64_t dt_ns = now_ts - g_last_lux_report_ts;
+                float min_rel = g_last_lux * 0.12f;
+                float thresh = (min_rel > 2.0f) ? min_rel : 2.0f;
+
+                if (g_last_lux < 0.0f ||
+                    (dt_ns >= 400000000LL && diff >= thresh) ||
+                    (filtered_lux == 0.0f && g_last_lux > 0.0f && g_als_dark_streak >= 4) ||
+                    (dt_ns >= 2000000000LL && diff >= 0.5f)) {
+
+                    g_last_lux = filtered_lux;
                     g_last_lux_report_ts = now_ts;
 
                     sensors_event_t syn;
@@ -1757,7 +1827,7 @@ static int compat_poll(
                     syn.sensor = g_als_handle >= 0 ? g_als_handle : 5;
                     syn.type = SENSOR_TYPE_LIGHT;
                     syn.timestamp = now_ts;
-                    syn.data[0] = lux;
+                    syn.data[0] = filtered_lux;
 
                     if (written < count) {
                         out[written++] = syn;
@@ -1765,8 +1835,8 @@ static int compat_poll(
                         queue_pending_locked(&syn);
                     }
 
-                    LOGI("synthesized front ALS lux=%.2f (c_net=%.1f ir_net=%.1f c_raw=%.1f bl=%.0f) -> handle=%d",
-                         lux, c_net, ir_net, clear, bl, syn.sensor);
+                    LOGI("synthesized front ALS lux=%.2f (raw=%.2f med=%.2f c_net=%.1f bl=%.0f) -> handle=%d",
+                         filtered_lux, lux, med_lux, c_net, bl, syn.sensor);
                 }
             }
             continue;
