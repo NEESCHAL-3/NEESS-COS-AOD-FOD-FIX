@@ -1386,6 +1386,10 @@ static int compat_batch(
             : 0;
     }
     if (g_als_handle >= 0 && handle == g_als_handle) {
+        pthread_mutex_lock(&g_lock);
+        g_last_lux = -1.0f;
+        g_last_lux_report_ts = 0;
+        pthread_mutex_unlock(&g_lock);
         if (g_als_raw_handle >= 0) {
             g_orig_batch(dev, g_als_raw_handle, flags, sampling_ns, latency_ns);
         }
@@ -1816,7 +1820,8 @@ static int compat_poll(
                 if (g_last_lux < 0.0f ||
                     (dt_ns >= 400000000LL && diff >= thresh) ||
                     (filtered_lux == 0.0f && g_last_lux > 0.0f && g_als_dark_streak >= 4) ||
-                    (dt_ns >= 2000000000LL && diff >= 0.5f)) {
+                    (dt_ns >= 2000000000LL && diff >= 0.5f) ||
+                    (dt_ns >= 2500000000LL)) {
 
                     g_last_lux = filtered_lux;
                     g_last_lux_report_ts = now_ts;
