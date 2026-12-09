@@ -7,6 +7,8 @@ LINKER="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-c
 test -x "$LINKER"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$LINKER"
 export CC_aarch64_linux_android="$LINKER"
+export CXX_aarch64_linux_android="${LINKER%-clang}-clang++"
+export AR_aarch64_linux_android="$(dirname "$LINKER")/llvm-ar"
 cargo test --locked
 cargo build --release --target aarch64-linux-android --locked
 BIN="$PWD/target/aarch64-linux-android/release/nees-rodin-aodd"

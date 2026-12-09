@@ -10,8 +10,11 @@ pub fn parse_power_state(text: &str) -> PowerState {
     let mut state = PowerState::Unknown;
     for line in text.lines() {
         let line = line.trim();
-        if line == "mWakefulness=Awake" || line == "mWakefulness=1" || line == "mInteractive=true"
-            || line == "Wakefulness: Awake" {
+        if line == "mWakefulness=Awake"
+            || line == "mWakefulness=1"
+            || line == "mInteractive=true"
+            || line == "Wakefulness: Awake"
+        {
             return PowerState::Awake;
         }
         if let Some(value) = line.strip_prefix("mWakefulness=") {
@@ -50,7 +53,9 @@ mod tests {
     #[test]
     fn screen_on_blocks_all_panel_writes() {
         assert!(!parse_power_state("  mWakefulness=Awake\n").permits_panel_override());
-        assert!(!parse_power_state("mWakefulness=Dozing\nmInteractive=true").permits_panel_override());
+        assert!(
+            !parse_power_state("mWakefulness=Dozing\nmInteractive=true").permits_panel_override()
+        );
     }
     #[test]
     fn known_screen_off_states_retain_aod_and_sofod() {
@@ -59,7 +64,13 @@ mod tests {
     }
     #[test]
     fn missing_denied_timed_out_queries_cannot_blank_screen() {
-        for text in ["", "Permission Denial: can't dump PowerManager", "DUMP TIMEOUT", "mWakefulness=Dreaming", "mWakefulnessChanging=false"] {
+        for text in [
+            "",
+            "Permission Denial: can't dump PowerManager",
+            "DUMP TIMEOUT",
+            "mWakefulness=Dreaming",
+            "mWakefulnessChanging=false",
+        ] {
             assert!(!parse_power_state(text).permits_panel_override(), "{text}");
         }
     }
@@ -69,7 +80,10 @@ mod tests {
     }
     #[test]
     fn coloros_duplicate_numeric_wakefulness_preserves_doze() {
-        assert!(parse_power_state("  mWakefulness=Dozing\n mWakefulnessChanging=false\nmWakefulness=3\n").permits_panel_override());
+        assert!(parse_power_state(
+            "  mWakefulness=Dozing\n mWakefulnessChanging=false\nmWakefulness=3\n"
+        )
+        .permits_panel_override());
         assert!(!parse_power_state("mWakefulness=Dozing\nmWakefulness=1").permits_panel_override());
     }
 }

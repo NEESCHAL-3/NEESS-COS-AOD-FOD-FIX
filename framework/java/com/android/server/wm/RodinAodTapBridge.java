@@ -65,9 +65,10 @@ public final class RodinAodTapBridge {
         ContentObserver observer = new ContentObserver(sHandler) {
             @Override public void onChange(boolean selfChange) { refresh(); }
         };
-        for (String key : new String[]{"Setting_AodEnable", "Setting_AodUserSetTime",
-                "Setting_AodSetTimeBeginHour", "Setting_AodSetTimeBeginMin",
-                "Setting_AodSetTimeEndHour", "Setting_AodSetTimeEndMin", "rodin_tap_to_aod_enabled"})
+        for (String key : new String[]{"Setting_AodSwitchEnable", "rodin_aod_energy_hidden",
+                "Setting_AodEnable", "Setting_AodUserSetTime", "Setting_AodSetTimeBeginHour",
+                "Setting_AodSetTimeBeginMin", "Setting_AodSetTimeEndHour", "Setting_AodSetTimeEndMin",
+                "rodin_tap_to_aod_enabled"})
             context.getContentResolver().registerContentObserver(Settings.Secure.getUriFor(key), false, observer);
         IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_ON);
         filter.addAction(Intent.ACTION_SCREEN_OFF);
@@ -75,7 +76,12 @@ public final class RodinAodTapBridge {
         filter.addAction(Intent.ACTION_TIME_CHANGED);
         filter.addAction(Intent.ACTION_TIMEZONE_CHANGED);
         context.registerReceiver(new BroadcastReceiver() {
-            @Override public void onReceive(Context c, Intent i) { refresh(); }
+            @Override public void onReceive(Context c, Intent i) {
+                if (Intent.ACTION_BOOT_COMPLETED.equals(i.getAction())) {
+                    Settings.Secure.putInt(c.getContentResolver(), "rodin_aod_energy_hidden", 0);
+                }
+                refresh();
+            }
         }, filter, Context.RECEIVER_NOT_EXPORTED);
         sHandler.post(() -> {
             RodinTouchBridge.sendNativeMode(11,0);
@@ -93,10 +99,26 @@ public final class RodinAodTapBridge {
         return Settings.Secure.getInt(sContext.getContentResolver(), name, fallback);
     }
 
+    private static int settingAny(String name, int fallback) {
+        String value = Settings.Secure.getString(sContext.getContentResolver(), name);
+        if (value == null || value.isEmpty() || "null".equals(value)) {
+            value = Settings.System.getString(sContext.getContentResolver(), name);
+        }
+        if (value == null || value.isEmpty() || "null".equals(value)) {
+            value = Settings.Global.getString(sContext.getContentResolver(), name);
+        }
+        if (value == null || value.isEmpty() || "null".equals(value)) return fallback;
+        try {
+            return Integer.parseInt(value);
+        } catch (NumberFormatException error) {
+            return fallback;
+        }
+    }
+
     private static boolean scheduleAllowsNow() {
-        if (setting("Setting_AodUserSetTime", 0) != 1) return true;
-        int sh=setting("Setting_AodSetTimeBeginHour", -1), sm=setting("Setting_AodSetTimeBeginMin", -1);
-        int eh=setting("Setting_AodSetTimeEndHour", -1), em=setting("Setting_AodSetTimeEndMin", -1);
+        if (settingAny("Setting_AodUserSetTime", 0) != 1) return true;
+        int sh=settingAny("Setting_AodSetTimeBeginHour", -1), sm=settingAny("Setting_AodSetTimeBeginMin", -1);
+        int eh=settingAny("Setting_AodSetTimeEndHour", -1), em=settingAny("Setting_AodSetTimeEndMin", -1);
         if (sh<0 || sh>23 || eh<0 || eh>23 || sm<0 || sm>59 || em<0 || em>59) return false;
         int start=sh*60+sm, end=eh*60+em;
         Calendar now=Calendar.getInstance();
@@ -184,13 +206,19 @@ public final class RodinAodTapBridge {
             long now=SystemClock.elapsedRealtime();
             if (!requested() || !uncovered() || now-sLastTap<300) return;
             sLastTap=now;
-            // The power-saving daemon hides clock content without changing the
-            // user's AOD preference. Restore that content on a physical tap,
-            // but never enable the AOD master switch or override its schedule.
-            if (setting("Setting_AodEnable",0)==1 && scheduleAllowsNow()
-                    && setting("Setting_AodSwitchEnable",0)==0) {
-                Settings.Secure.putInt(sContext.getContentResolver(),"Setting_AodSwitchEnable",1);
+            // Never change the user's AOD master switch. The native callback is
+            // still delivered when AOD content is disabled: ColorOS uses that
+            // path for its fingerprint hint-only behavior. Only NEES' private
+            // energy-hidden marker is cleared when content is user-authorized.
+            boolean aodAllowed = setting("Setting_AodSwitchEnable",0)==1 && scheduleAllowsNow();
+            if (aodAllowed) {
+                if (setting("rodin_aod_energy_hidden",0)==1) {
+                    Settings.Secure.putInt(sContext.getContentResolver(),"rodin_aod_energy_hidden",0);
+                    Log.i(TAG,"AOD energy-hidden marker cleared for hardware tap; user AOD switch unchanged");
+                }
                 Log.i(TAG,"AOD clock content restored for hardware tap");
+            } else {
+                Log.i(TAG,"AOD disabled by user or schedule; delivering native fingerprint-hint callback only");
             }
             Object policy=policy();
             Field lock=policy.getClass().getDeclaredField("mLock");

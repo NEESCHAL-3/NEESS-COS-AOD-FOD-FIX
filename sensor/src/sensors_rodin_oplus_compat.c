@@ -31,6 +31,31 @@
 #define MTK_SMD_TYPE          17
 #define OPLUS_TILT_TYPE       65611
 #define OPLUS_TILT_HANDLE     0x6f11
+#define OPLUS_AOD_LIGHT_TYPE  0x1004e
+#define OPLUS_AOD_LIGHT_HANDLE 0x6f14
+#define XIAOMI_ALS_FACTORY_TYPE 33171007
+
+/* Oplus HealthService's preferred extended step-counter sensor. */
+#define OPLUS_STEP_COUNTER_TYPE   33171034
+#define OPLUS_STEP_COUNTER_HANDLE 0x6f13
+#define ANDROID_STEP_COUNTER_TYPE 19
+
+/* RODIN_CHOP_INTEGRATION */
+#define RODIN_CHOP_TYPE       33171085
+#define RODIN_CHOP_HANDLE     0x6f12
+#define CHOP_ACCEL_TYPE       1
+#define CHOP_GYRO_TYPE        4
+#define CHOP_INTERNAL_NS      20000000LL
+#define CHOP_BATCH_LATENCY_NS 100000000LL
+#define CHOP_DEFAULT_NS       20000000LL
+/* Balanced Chop tuning: slightly easier intentional activation, while keeping
+ * a direction-coherence gate to reject unstructured impact/shake bursts. */
+#define CHOP_GYRO_TRIGGER_RAD_S       5.5f
+#define CHOP_GYRO_REARM_RAD_S         3.5f
+#define CHOP_ACCEL_TRIGGER_M_S2       11.0f
+#define CHOP_ACCEL_FREEFALL_M_S2      3.5f
+#define CHOP_FREEFALL_MIN_NS          80000000LL
+#define CHOP_REVERSAL_DOT_MAX        -0.25f
 
 typedef struct hw_module_t hw_module_t;
 typedef struct hw_device_t hw_device_t;
@@ -103,7 +128,15 @@ typedef struct {
 
     int64_t timestamp;
 
-    float data[16];
+    /* Android TYPE_STEP_COUNTER payload is a uint64_t in the same ABI slot
+     * as the float data array. Keep both views so the bridge can decode it. */
+    union {
+        float data[16];
+        union {
+            uint64_t data[8];
+            uint64_t step_counter;
+        } u64;
+    };
 
     uint32_t flags;
     uint32_t reserved1[3];
@@ -214,6 +247,28 @@ static int g_hand_handle = -1;
 static int g_als_handle = 5;
 static int g_als_raw_handle = 0x5e;
 static int g_synth_handle = OPLUS_TILT_HANDLE;
+static int g_chop_handle = RODIN_CHOP_HANDLE;
+static int g_oplus_step_handle = OPLUS_STEP_COUNTER_HANDLE;
+static int g_step_count_handle = -1;
+static int g_oplus_step_enabled;
+static int g_native_step_enabled;
+static unsigned g_step_bridge_events;
+static int g_accel_handle = -1;
+static int g_gyro_handle = -1;
+static int g_chop_enabled;
+static int g_accel_external_enabled;
+static int g_gyro_external_enabled;
+static int64_t g_accel_external_ns = CHOP_DEFAULT_NS;
+static int64_t g_gyro_external_ns = CHOP_DEFAULT_NS;
+static float g_chop_accel_mag;
+static int64_t g_chop_accel_ts;
+static int g_chop_gyro_armed = 1;
+static int64_t g_chop_pulses[3];
+static float g_chop_pulse_dirs[3][3];
+static unsigned g_chop_pulse_count;
+static int64_t g_chop_last_trigger_ts;
+static int64_t g_chop_veto_until_ts;
+static int64_t g_chop_freefall_start_ts;
 
 static sensor_dev_prefix *g_dev;
 
@@ -229,8 +284,52 @@ static int g_pickup_enabled;
 static int g_synth_enabled;
 static int g_tilt_enabled;
 static int g_als_enabled;
+static int g_als_factory_handle = -1;
+static int g_als_factory_external_enabled;
+static int g_aod_als_handle = OPLUS_AOD_LIGHT_HANDLE;
+static int g_aod_als_enabled;
+static int g_aod_first_sample_pending;
+static float g_last_aod_lux = -1.0f;
+static int64_t g_last_aod_lux_ts;
 static float g_last_lux = -1.0f;
 static int64_t g_last_lux_report_ts;
+
+/* Front ALS smoothing & anti-drop filter state */
+#define ALS_MEDIAN_WIN 5
+static float g_als_win[ALS_MEDIAN_WIN];
+static int g_als_win_count;
+static int g_als_win_idx;
+static float g_als_ema_lux = -1.0f;
+static int g_als_dark_streak;
+
+static float als_median_push(float v) {
+    g_als_win[g_als_win_idx] = v;
+    g_als_win_idx = (g_als_win_idx + 1) % ALS_MEDIAN_WIN;
+    if (g_als_win_count < ALS_MEDIAN_WIN) g_als_win_count++;
+
+    float tmp[ALS_MEDIAN_WIN];
+    int n = g_als_win_count;
+    for (int i = 0; i < n; ++i) tmp[i] = g_als_win[i];
+    for (int i = 1; i < n; ++i) {
+        float key = tmp[i];
+        int j = i - 1;
+        while (j >= 0 && tmp[j] > key) {
+            tmp[j + 1] = tmp[j];
+            --j;
+        }
+        tmp[j + 1] = key;
+    }
+    return tmp[n / 2];
+}
+
+static void als_filter_reset(void) {
+    g_last_lux = -1.0f;
+    g_last_lux_report_ts = 0;
+    g_als_win_count = 0;
+    g_als_win_idx = 0;
+    g_als_ema_lux = -1.0f;
+    g_als_dark_streak = 0;
+}
 
 static sensors_event_t *g_scratch;
 static size_t g_scratch_cap;
@@ -290,6 +389,150 @@ static int handle_exists(
     return 0;
 }
 
+/*
+ * HealthService 17.1.1 prefers sensor type 33171034.  Its fallback path
+ * registers TYPE_STEP_COUNTER (19) with an empty listener.  Expose a
+ * separate descriptor backed by the original step counter so the service
+ * selects its real Oplus event-processing path without replacing type 19.
+ */
+static int append_oplus_aod_light_locked(
+    const sensor_t *real_list,
+    int real_count)
+{
+    if (g_als_handle < 0)
+        return 0;
+
+    const sensor_t *src = NULL;
+    for (int i = 0; i < real_count; ++i) {
+        if (real_list[i].handle == g_als_handle) {
+            src = &real_list[i];
+            break;
+        }
+    }
+    if (!src)
+        return 0;
+
+    while (handle_exists(real_list, real_count, g_aod_als_handle) ||
+           g_aod_als_handle == g_synth_handle ||
+           g_aod_als_handle == g_chop_handle ||
+           g_aod_als_handle == g_oplus_step_handle) {
+        ++g_aod_als_handle;
+    }
+
+    sensor_t *dst = &g_list[g_list_count++];
+    *dst = *src;
+    dst->name = "Rodin Oplus AOD Light";
+    dst->vendor = "RodinCompat";
+    dst->version = 1;
+    dst->handle = g_aod_als_handle;
+    dst->type = OPLUS_AOD_LIGHT_TYPE;
+    dst->stringType = "oplus.sensor.aod_light";
+    /* On-change non-wake-up light sensor matching OplusAODLightController */
+    dst->flags = (src->flags & ~0x1u) | 0x2u;
+
+    LOGI("added Oplus AOD light descriptor type=0x%x (%d) handle=%d backed_by=%d flags=0x%x",
+         dst->type, dst->type, dst->handle, g_als_handle, dst->flags);
+    return 1;
+}
+
+static int append_oplus_step_counter_locked(
+    const sensor_t *real_list,
+    int real_count)
+{
+    if (g_step_count_handle < 0)
+        return 0;
+
+    const sensor_t *src = NULL;
+    for (int i = 0; i < real_count; ++i) {
+        if (real_list[i].handle == g_step_count_handle) {
+            src = &real_list[i];
+            break;
+        }
+    }
+
+    if (!src) {
+        LOGW("cannot expose Oplus step counter: native handle %d not found",
+             g_step_count_handle);
+        return 0;
+    }
+
+    /*
+     * SensorService exposes descriptors in handle order on this device (as
+     * observed in dumpsys sensorservice). The native elevator sensor is also
+     * type 33171034, handle 0x43, so merely moving the bridge earlier in the
+     * HAL array is not sufficient. Give the bridge the closest free handle
+     * below that native collision, while preserving all native handles.
+     */
+    int native_type_collision_handle = -1;
+    for (int i = 0; i < real_count; ++i) {
+        if (real_list[i].type == OPLUS_STEP_COUNTER_TYPE) {
+            native_type_collision_handle = real_list[i].handle;
+            break;
+        }
+    }
+
+    int chosen_handle = -1;
+    if (native_type_collision_handle > 1) {
+        for (int candidate = native_type_collision_handle - 1;
+             candidate > 0; --candidate) {
+            if (!handle_exists(real_list, real_count, candidate) &&
+                candidate != g_synth_handle &&
+                candidate != g_chop_handle) {
+                chosen_handle = candidate;
+                break;
+            }
+        }
+    }
+
+    if (chosen_handle >= 0) {
+        g_oplus_step_handle = chosen_handle;
+    } else {
+        g_oplus_step_handle = OPLUS_STEP_COUNTER_HANDLE;
+        while (handle_exists(real_list, real_count, g_oplus_step_handle) ||
+               g_oplus_step_handle == g_synth_handle ||
+               g_oplus_step_handle == g_chop_handle) {
+            ++g_oplus_step_handle;
+        }
+    }
+
+    sensor_t *dst = &g_list[g_list_count++];
+    *dst = *src;
+    dst->name = "Rodin Oplus Step Counter";
+    dst->vendor = "RodinCompat";
+    dst->version = 1;
+    dst->handle = g_oplus_step_handle;
+    dst->type = OPLUS_STEP_COUNTER_TYPE;
+    dst->stringType = "oplus.sensor.step_counter";
+
+    /*
+     * HealthService calls getDefaultSensor(33171034, true), so this
+     * descriptor must advertise the wake-up bit (0x1). The physical backing
+     * step_count sensor itself remains unchanged and non-wake-up; see test
+     * notes for the screen-off limitation of this synthetic bridge.
+     */
+    dst->flags = src->flags | 0x1u;
+
+    /* Also prioritize in the HAL list for implementations preserving order. */
+    if (native_type_collision_handle >= 0) {
+        for (int i = 0; i < g_list_count - 1; ++i) {
+            if (g_list[i].handle == native_type_collision_handle) {
+                sensor_t bridge = *dst;
+                size_t move_count = (size_t)(g_list_count - i - 1);
+                memmove(&g_list[i + 1], &g_list[i],
+                        move_count * sizeof(sensor_t));
+                g_list[i] = bridge;
+                dst = &g_list[i];
+                break;
+            }
+        }
+    }
+
+    LOGI("added Oplus step-counter descriptor type=%d handle=%d backed_by=%d flags=0x%x native_collision=%d",
+         dst->type, dst->handle, g_step_count_handle, dst->flags,
+         native_type_collision_handle);
+    return 1;
+}
+
 static int build_sensor_list_locked(void)
 {
     if (g_list)
@@ -338,14 +581,30 @@ static int build_sensor_list_locked(void)
 
     g_pickup_handle = -1;
     g_tilt_handle = -1;
+    g_step_count_handle = -1;
+    g_step_bridge_events = 0;
     g_fod_handle = -1;
     g_aod_handle = -1;
     g_smd_handle = -1;
     g_hand_handle = -1;
+    g_als_factory_handle = -1;
 
     for (int i = 0;
          i < real_count;
          ++i) {
+
+        if (real_list[i].type == CHOP_ACCEL_TYPE) {
+            g_accel_handle = real_list[i].handle;
+        } else if (real_list[i].type == CHOP_GYRO_TYPE) {
+            g_gyro_handle = real_list[i].handle;
+        }
+
+        if (real_list[i].type == ANDROID_STEP_COUNTER_TYPE) {
+            g_step_count_handle = real_list[i].handle;
+            LOGI("found native step_count handle=%d flags=0x%x name=%s",
+                 g_step_count_handle, real_list[i].flags,
+                 real_list[i].name ? real_list[i].name : "(null)");
+        }
 
         if (real_list[i].type ==
             XIAOMI_PICKUP_TYPE) {
@@ -429,26 +688,74 @@ static int build_sensor_list_locked(void)
                  real_list[i].name ?
                     real_list[i].name :
                     "(null)");
+        } else if (real_list[i].type == XIAOMI_ALS_FACTORY_TYPE) {
+            g_als_factory_handle = real_list[i].handle;
+            LOGI("found front ALS factory handle=%d flags=0x%x name=%s",
+                 g_als_factory_handle,
+                 real_list[i].flags,
+                 real_list[i].name ? real_list[i].name : "(null)");
         }
     }
 
     if (g_pickup_handle < 0) {
-        LOGE("Xiaomi pickup type %d not found",
+        LOGW("Xiaomi pickup type %d not found; keeping native list and adding Chop if IMU exists",
              XIAOMI_PICKUP_TYPE);
 
-        g_list =
-            calloc((size_t)real_count,
-                   sizeof(sensor_t));
+        int add_chop = (g_accel_handle >= 0 && g_gyro_handle >= 0);
+        int add_step = (g_step_count_handle >= 0);
+        int add_aod_als = (g_als_handle >= 0);
+        while (handle_exists(real_list, real_count, g_chop_handle) ||
+               g_chop_handle == g_synth_handle)
+            ++g_chop_handle;
 
+        while (handle_exists(real_list, real_count, g_oplus_step_handle) ||
+               g_oplus_step_handle == g_synth_handle ||
+               g_oplus_step_handle == g_chop_handle)
+            ++g_oplus_step_handle;
+
+        g_list = calloc((size_t)real_count + (size_t)add_chop + (size_t)add_step + (size_t)add_aod_als,
+                        sizeof(sensor_t));
         if (!g_list)
             return 0;
-
-        memcpy(g_list,
-               real_list,
-               (size_t)real_count *
-               sizeof(sensor_t));
-
+        memcpy(g_list, real_list, (size_t)real_count * sizeof(sensor_t));
         g_list_count = real_count;
+
+        if (add_chop) {
+            const sensor_t *accel = NULL;
+            for (int i = 0; i < real_count; ++i)
+                if (g_list[i].handle == g_accel_handle) { accel = &g_list[i]; break; }
+            if (accel) {
+                sensor_t *dst = &g_list[g_list_count++];
+                *dst = *accel;
+                dst->name = "Rodin Chop Wakeup";
+                dst->vendor = "RodinCompat";
+                dst->version = 1;
+                dst->handle = g_chop_handle;
+                dst->type = RODIN_CHOP_TYPE;
+                dst->maxRange = 1.0f;
+                dst->resolution = 1.0f;
+                dst->power = 0.5f;
+                dst->minDelay = 0;
+                dst->fifoReservedEventCount = 0;
+                dst->fifoMaxEventCount = 0;
+                dst->stringType = "com.rodin.sensor.chop_wakeup";
+                dst->requiredPermission = "";
+                dst->maxDelay = 0;
+                dst->flags = 0x7;
+                LOGI("added Chop descriptor type=%d handle=%d flags=0x%x",
+                     dst->type, dst->handle, dst->flags);
+            }
+        } else {
+            LOGE("cannot expose Chop: accel=%d gyro=%d", g_accel_handle, g_gyro_handle);
+        }
+
+        if (add_step)
+            append_oplus_step_counter_locked(real_list, real_count);
+        else
+            LOGW("Oplus step-counter bridge unavailable: native step_count not found");
+
+        if (add_aod_als)
+            append_oplus_aod_light_locked(real_list, real_count);
 
         return g_list_count;
     }
@@ -461,8 +768,20 @@ static int build_sensor_list_locked(void)
         ++g_synth_handle;
     }
 
+    int add_chop = (g_accel_handle >= 0 && g_gyro_handle >= 0);
+    int add_step = (g_step_count_handle >= 0);
+    int add_aod_als = (g_als_handle >= 0);
+    while (handle_exists(real_list, real_count, g_chop_handle) ||
+           g_chop_handle == g_synth_handle)
+        ++g_chop_handle;
+
+    while (handle_exists(real_list, real_count, g_oplus_step_handle) ||
+           g_oplus_step_handle == g_synth_handle ||
+           g_oplus_step_handle == g_chop_handle)
+        ++g_oplus_step_handle;
+
     g_list =
-        calloc((size_t)real_count + 1,
+        calloc((size_t)real_count + 1 + (size_t)add_chop + (size_t)add_step + (size_t)add_aod_als,
                sizeof(sensor_t));
 
     if (!g_list) {
@@ -515,14 +834,50 @@ static int build_sensor_list_locked(void)
     dst->stringType =
         "oplus.sensor.tilt_detector";
 
-    g_list_count =
-        real_count + 1;
+    g_list_count = real_count + 1;
+
+    if (add_chop) {
+        const sensor_t *accel = NULL;
+        for (int i = 0; i < real_count; ++i)
+            if (g_list[i].handle == g_accel_handle) { accel = &g_list[i]; break; }
+        if (accel) {
+            sensor_t *chop = &g_list[g_list_count++];
+            *chop = *accel;
+            chop->name = "Rodin Chop Wakeup";
+            chop->vendor = "RodinCompat";
+            chop->version = 1;
+            chop->handle = g_chop_handle;
+            chop->type = RODIN_CHOP_TYPE;
+            chop->maxRange = 1.0f;
+            chop->resolution = 1.0f;
+            chop->power = 0.5f;
+            chop->minDelay = 0;
+            chop->fifoReservedEventCount = 0;
+            chop->fifoMaxEventCount = 0;
+            chop->stringType = "com.rodin.sensor.chop_wakeup";
+            chop->requiredPermission = "";
+            chop->maxDelay = 0;
+            chop->flags = 0x7;
+            LOGI("added Chop descriptor type=%d handle=%d flags=0x%x; original type retained",
+                 chop->type, chop->handle, chop->flags);
+        }
+    } else {
+        LOGE("cannot expose Chop: accel=%d gyro=%d", g_accel_handle, g_gyro_handle);
+    }
 
     LOGI("added synthetic type=%d handle=%d from pickup=%d flags=0x%x",
          OPLUS_TILT_TYPE,
          g_synth_handle,
          g_pickup_handle,
          dst->flags);
+
+    if (add_step)
+        append_oplus_step_counter_locked(real_list, real_count);
+    else
+        LOGW("Oplus step-counter bridge unavailable: native step_count not found");
+
+    if (add_aod_als)
+        append_oplus_aod_light_locked(real_list, real_count);
 
     return g_list_count;
 }
@@ -569,6 +924,159 @@ static int pop_pending_locked(
     return n;
 }
 
+
+/* RODIN_CHOP_INTEGRATION: internal IMU subscriptions coexist with normal clients. */
+static int chop_apply_physical_locked(sensor_dev_prefix *dev, int handle)
+{
+    int is_accel = (handle == g_accel_handle);
+    int external = is_accel ? g_accel_external_enabled : g_gyro_external_enabled;
+    int64_t external_ns = is_accel ? g_accel_external_ns : g_gyro_external_ns;
+    int wanted = external || g_chop_enabled;
+    int64_t period = g_chop_enabled ? CHOP_INTERNAL_NS : external_ns;
+    int rc = 0;
+
+    if (g_orig_batch) {
+        int64_t latency = (g_chop_enabled && !external) ? CHOP_BATCH_LATENCY_NS : 0;
+        rc = g_orig_batch(dev, handle, 0, period, latency);
+    } else if (g_orig_setDelay) {
+        rc = g_orig_setDelay(dev, handle, period);
+    }
+    if (rc != 0)
+        return rc;
+    return g_orig_activate ? g_orig_activate(dev, handle, wanted) : -EINVAL;
+}
+
+static int chop_feed_event_locked(const sensors_event_t *ev, int64_t *trigger_ts)
+{
+    if (ev->sensor == g_accel_handle || ev->type == CHOP_ACCEL_TYPE) {
+        float amag = sqrtf(ev->data[0] * ev->data[0] +
+                           ev->data[1] * ev->data[1] +
+                           ev->data[2] * ev->data[2]);
+
+        /* Keep rolling peak accel over 120ms so 100ms FIFO batch ordering never hides a flick. */
+        if (g_chop_accel_ts <= 0 ||
+            llabs(ev->timestamp - g_chop_accel_ts) > 120000000LL ||
+            amag >= g_chop_accel_mag) {
+            g_chop_accel_mag = amag;
+            g_chop_accel_ts = ev->timestamp;
+        }
+
+        /* Sustained free-fall (< 3.5 m/s^2 for >= 80ms) indicates tossing/dropping the phone,
+         * whereas brief turnaround dips during intentional wrist chops last < 40ms. */
+        if (amag < CHOP_ACCEL_FREEFALL_M_S2) {
+            if (g_chop_freefall_start_ts == 0) {
+                g_chop_freefall_start_ts = ev->timestamp;
+            } else if (ev->timestamp - g_chop_freefall_start_ts >= CHOP_FREEFALL_MIN_NS) {
+                g_chop_veto_until_ts = ev->timestamp + 900000000LL;
+                g_chop_pulse_count = 0;
+            }
+        } else {
+            g_chop_freefall_start_ts = 0;
+        }
+        return 0;
+    }
+
+    if (ev->sensor != g_gyro_handle && ev->type != CHOP_GYRO_TYPE)
+        return 0;
+
+    float gyro = sqrtf(ev->data[0] * ev->data[0] +
+                       ev->data[1] * ev->data[1] +
+                       ev->data[2] * ev->data[2]);
+    if (gyro < CHOP_GYRO_REARM_RAD_S) {
+        g_chop_gyro_armed = 1;
+        return 0;
+    }
+    if (gyro < CHOP_GYRO_TRIGGER_RAD_S)
+        return 0;
+
+    if (ev->timestamp < g_chop_veto_until_ts) {
+        g_chop_gyro_armed = 0;
+        g_chop_pulse_count = 0;
+        return 0;
+    }
+
+    float ux = ev->data[0] / gyro;
+    float uy = ev->data[1] / gyro;
+    float uz = ev->data[2] / gyro;
+
+    /* Allow immediate re-arm if wrist rotation clearly reversed direction after >= 70ms. */
+    if (!g_chop_gyro_armed) {
+        if (g_chop_pulse_count > 0) {
+            int64_t dt_prev = ev->timestamp - g_chop_pulses[g_chop_pulse_count - 1];
+            float dot_prev = ux * g_chop_pulse_dirs[g_chop_pulse_count - 1][0] +
+                             uy * g_chop_pulse_dirs[g_chop_pulse_count - 1][1] +
+                             uz * g_chop_pulse_dirs[g_chop_pulse_count - 1][2];
+            if (dt_prev >= 70000000LL && dot_prev <= CHOP_REVERSAL_DOT_MAX) {
+                g_chop_gyro_armed = 1;
+            }
+        }
+        if (!g_chop_gyro_armed)
+            return 0;
+    }
+
+    /* Require matching linear acceleration within 120ms (FIFO-batch safe). */
+    if (g_chop_accel_ts <= 0 ||
+        llabs(ev->timestamp - g_chop_accel_ts) > 120000000LL ||
+        g_chop_accel_mag < CHOP_ACCEL_TRIGGER_M_S2)
+        return 0;
+
+    if (g_chop_last_trigger_ts > 0 &&
+        ev->timestamp - g_chop_last_trigger_ts < 1500000000LL) {
+        g_chop_gyro_armed = 0;
+        return 0;
+    }
+
+    g_chop_gyro_armed = 0;
+
+    if (g_chop_pulse_count > 0) {
+        int64_t dt = ev->timestamp - g_chop_pulses[g_chop_pulse_count - 1];
+        /* Reject bounce chatter (< 70ms) and slow walking arm swings (> 400ms). */
+        if (dt < 70000000LL)
+            return 0;
+        if (dt > 400000000LL) {
+            g_chop_pulse_count = 0;
+        } else {
+            float dot = ux * g_chop_pulse_dirs[g_chop_pulse_count - 1][0] +
+                        uy * g_chop_pulse_dirs[g_chop_pulse_count - 1][1] +
+                        uz * g_chop_pulse_dirs[g_chop_pulse_count - 1][2];
+            if (dot > CHOP_REVERSAL_DOT_MAX) {
+                LOGI("Chop pulse reset: non-reversing dot=%.2f (gyro=%.2f accel=%.2f)",
+                     dot, gyro, g_chop_accel_mag);
+                g_chop_pulse_count = 0;
+            }
+        }
+    }
+
+    unsigned slot = g_chop_pulse_count++;
+    g_chop_pulses[slot] = ev->timestamp;
+    g_chop_pulse_dirs[slot][0] = ux;
+    g_chop_pulse_dirs[slot][1] = uy;
+    g_chop_pulse_dirs[slot][2] = uz;
+
+    if (g_chop_pulse_count < 3) {
+        LOGI("Chop pulse #%u accepted (gyro=%.2f accel=%.2f)",
+             g_chop_pulse_count, gyro, g_chop_accel_mag);
+        return 0;
+    }
+
+    int64_t total_span = g_chop_pulses[2] - g_chop_pulses[0];
+    if (total_span > 850000000LL) {
+        g_chop_pulses[0] = g_chop_pulses[1];
+        g_chop_pulses[1] = g_chop_pulses[2];
+        memcpy(g_chop_pulse_dirs[0], g_chop_pulse_dirs[1], sizeof(g_chop_pulse_dirs[0]));
+        memcpy(g_chop_pulse_dirs[1], g_chop_pulse_dirs[2], sizeof(g_chop_pulse_dirs[1]));
+        g_chop_pulse_count = 2;
+        return 0;
+    }
+
+    g_chop_pulse_count = 0;
+    g_chop_last_trigger_ts = ev->timestamp;
+    LOGI("Chop trigger (alternating double-chop) gyro=%.2f accel=%.2f span_ms=%" PRId64,
+         gyro, g_chop_accel_mag, (int64_t)(total_span / 1000000LL));
+    *trigger_ts = ev->timestamp;
+    return 1;
+}
+
 static int compat_activate(
     sensor_dev_prefix *dev,
     int handle,
@@ -579,9 +1087,107 @@ static int compat_activate(
 
     enabled = !!enabled;
 
+    /* Keep native TYPE_STEP_COUNTER clients and Oplus bridge clients independent. */
+    if (handle == g_step_count_handle || handle == g_oplus_step_handle) {
+        if (g_step_count_handle < 0)
+            return -EINVAL;
+
+        pthread_mutex_lock(&g_lock);
+        int old_oplus = g_oplus_step_enabled;
+        int old_native = g_native_step_enabled;
+        if (handle == g_oplus_step_handle)
+            g_oplus_step_enabled = enabled;
+        else
+            g_native_step_enabled = enabled;
+
+        int wanted = g_oplus_step_enabled || g_native_step_enabled;
+        int rc = g_orig_activate(dev, g_step_count_handle, wanted);
+        if (rc != 0) {
+            g_oplus_step_enabled = old_oplus;
+            g_native_step_enabled = old_native;
+            g_orig_activate(dev, g_step_count_handle,
+                            old_oplus || old_native);
+        }
+        LOGI("Oplus step bridge activate handle=%d enabled=%d native=%d bridge=%d physical=%d rc=%d",
+             handle, enabled, g_native_step_enabled, g_oplus_step_enabled,
+             wanted, rc);
+        pthread_mutex_unlock(&g_lock);
+        return rc;
+    }
+
+    if (handle == g_chop_handle) {
+        pthread_mutex_lock(&g_lock);
+        if (g_accel_handle < 0 || g_gyro_handle < 0) {
+            pthread_mutex_unlock(&g_lock);
+            return -EINVAL;
+        }
+        int old = g_chop_enabled;
+        g_chop_enabled = enabled;
+        if (enabled && !old) {
+            g_chop_pulse_count = 0;
+            memset(g_chop_pulses, 0, sizeof(g_chop_pulses));
+            memset(g_chop_pulse_dirs, 0, sizeof(g_chop_pulse_dirs));
+            g_chop_gyro_armed = 1;
+            g_chop_accel_ts = 0;
+            g_chop_veto_until_ts = 0;
+            g_chop_freefall_start_ts = 0;
+        }
+        int ra = chop_apply_physical_locked(dev, g_accel_handle);
+        int rg = chop_apply_physical_locked(dev, g_gyro_handle);
+        if (ra != 0 || rg != 0) {
+            g_chop_enabled = old;
+            chop_apply_physical_locked(dev, g_accel_handle);
+            chop_apply_physical_locked(dev, g_gyro_handle);
+        }
+        LOGI("Chop activate=%d accel_rc=%d gyro_rc=%d", enabled, ra, rg);
+        pthread_mutex_unlock(&g_lock);
+        return ra != 0 ? ra : rg;
+    }
+
+    if (handle == g_accel_handle || handle == g_gyro_handle) {
+        pthread_mutex_lock(&g_lock);
+        int *state = handle == g_accel_handle ? &g_accel_external_enabled : &g_gyro_external_enabled;
+        int old = *state;
+        *state = enabled;
+        int rc = chop_apply_physical_locked(dev, handle);
+        if (rc != 0) { *state = old; chop_apply_physical_locked(dev, handle); }
+        pthread_mutex_unlock(&g_lock);
+        return rc;
+    }
+
+    if ((g_aod_als_handle >= 0 && handle == g_aod_als_handle) ||
+        (g_als_factory_handle >= 0 && handle == g_als_factory_handle)) {
+        if (g_als_factory_handle < 0)
+            return -EINVAL;
+        pthread_mutex_lock(&g_lock);
+        if (handle == g_aod_als_handle) {
+            g_aod_als_enabled = enabled;
+            if (enabled) {
+                g_aod_first_sample_pending = 1;
+                g_last_aod_lux = -1.0f;
+            }
+        } else {
+            g_als_factory_external_enabled = enabled;
+        }
+        int wanted = g_aod_als_enabled || g_als_factory_external_enabled;
+        if (wanted && g_orig_batch) {
+            g_orig_batch(dev, g_als_factory_handle, 0, 50000000LL, 0);
+        }
+        int rc = g_orig_activate(dev, g_als_factory_handle, wanted);
+        if (wanted && g_orig_setDelay) {
+            g_orig_setDelay(dev, g_als_factory_handle, 50000000LL);
+        }
+        LOGI("activate AOD ALS handle=%d enabled=%d (aod=%d ext_factory=%d factory_handle=%d rc=%d)",
+             handle, enabled, g_aod_als_enabled, g_als_factory_external_enabled,
+             g_als_factory_handle, rc);
+        pthread_mutex_unlock(&g_lock);
+        return rc;
+    }
+
     if (g_als_handle >= 0 && handle == g_als_handle) {
         pthread_mutex_lock(&g_lock);
         g_als_enabled = enabled;
+        als_filter_reset();
         LOGI("activate front ALS handle=%d enabled=%d (raw_handle=%d)",
              g_als_handle, enabled, g_als_raw_handle);
         int r1 = g_orig_activate(dev, g_als_handle, enabled);
@@ -691,6 +1297,31 @@ static int compat_setDelay(
     if (!g_orig_setDelay)
         return -EINVAL;
 
+    /* Oplus step counter is synthetic but uses the native step-counter device. */
+    if (handle == g_oplus_step_handle) {
+        if (g_step_count_handle < 0)
+            return -EINVAL;
+        return g_orig_setDelay(dev, g_step_count_handle, ns);
+    }
+
+    /* No physical HAL handle exists for the synthetic Chop sensor. */
+    if (handle == g_chop_handle) {
+        LOGI("Chop setDelay accepted period=%" PRId64, ns);
+        return 0;
+    }
+
+    if (handle == g_accel_handle || handle == g_gyro_handle) {
+        pthread_mutex_lock(&g_lock);
+        if (handle == g_accel_handle) g_accel_external_ns = ns;
+        else g_gyro_external_ns = ns;
+        int64_t actual = g_chop_enabled && ns > CHOP_INTERNAL_NS ? CHOP_INTERNAL_NS : ns;
+        int rc = g_orig_setDelay(dev, handle, actual);
+        pthread_mutex_unlock(&g_lock);
+        return rc;
+    }
+    if (g_aod_als_handle >= 0 && handle == g_aod_als_handle) {
+        return g_als_factory_handle >= 0 ? g_orig_setDelay(dev, g_als_factory_handle, ns) : 0;
+    }
     if (g_als_handle >= 0 && handle == g_als_handle) {
         if (g_als_raw_handle >= 0) {
             g_orig_setDelay(dev, g_als_raw_handle, ns);
@@ -721,7 +1352,44 @@ static int compat_batch(
     if (!g_orig_batch)
         return -EINVAL;
 
+    /* Map Oplus step-counter batching to the original on-change counter. */
+    if (handle == g_oplus_step_handle) {
+        if (g_step_count_handle < 0)
+            return -EINVAL;
+        int rc = g_orig_batch(dev, g_step_count_handle, flags,
+                              sampling_ns, latency_ns);
+        LOGI("Oplus step bridge batch sampling=%" PRId64 " latency=%" PRId64 " rc=%d",
+             sampling_ns, latency_ns, rc);
+        return rc;
+    }
+
+    /* Chop is synthetic: its physical IMU batching is managed internally. */
+    if (handle == g_chop_handle) {
+        LOGI("Chop batch accepted sampling=%" PRId64 " latency=%" PRId64,
+             sampling_ns, latency_ns);
+        return 0;
+    }
+
+    if (handle == g_accel_handle || handle == g_gyro_handle) {
+        pthread_mutex_lock(&g_lock);
+        if (handle == g_accel_handle) g_accel_external_ns = sampling_ns;
+        else g_gyro_external_ns = sampling_ns;
+        int64_t actual = g_chop_enabled && sampling_ns > CHOP_INTERNAL_NS ? CHOP_INTERNAL_NS : sampling_ns;
+        int64_t actual_latency = g_chop_enabled ? (latency_ns < CHOP_BATCH_LATENCY_NS ? latency_ns : CHOP_BATCH_LATENCY_NS) : latency_ns;
+        int rc = g_orig_batch(dev, handle, flags, actual, actual_latency);
+        pthread_mutex_unlock(&g_lock);
+        return rc;
+    }
+    if (g_aod_als_handle >= 0 && handle == g_aod_als_handle) {
+        return g_als_factory_handle >= 0
+            ? g_orig_batch(dev, g_als_factory_handle, flags, sampling_ns, latency_ns)
+            : 0;
+    }
     if (g_als_handle >= 0 && handle == g_als_handle) {
+        pthread_mutex_lock(&g_lock);
+        g_last_lux = -1.0f;
+        g_last_lux_report_ts = 0;
+        pthread_mutex_unlock(&g_lock);
         if (g_als_raw_handle >= 0) {
             g_orig_batch(dev, g_als_raw_handle, flags, sampling_ns, latency_ns);
         }
@@ -755,11 +1423,17 @@ static int compat_flush(
      * carrying the real Xiaomi handle for
      * the synthetic Oplus sensor.
      */
-    if (handle ==
-        g_synth_handle) {
-
-        return -EINVAL;
+    if (handle == g_oplus_step_handle) {
+        if (g_step_count_handle < 0)
+            return -EINVAL;
+        return g_orig_flush(dev, g_step_count_handle);
     }
+
+    if (handle == g_aod_als_handle && g_als_factory_handle >= 0)
+        return g_orig_flush(dev, g_als_factory_handle);
+
+    if (handle == g_synth_handle || handle == g_chop_handle)
+        return -EINVAL;
 
     return g_orig_flush(
         dev,
@@ -773,12 +1447,11 @@ static int compat_inject(
     if (!g_orig_inject)
         return -EINVAL;
 
-    if (event &&
-        event->sensor ==
-            g_synth_handle) {
-
+    if (event && (event->sensor == g_synth_handle ||
+                  event->sensor == g_chop_handle ||
+                  event->sensor == g_oplus_step_handle ||
+                  event->sensor == g_aod_als_handle))
         return -EINVAL;
-    }
 
     return g_orig_inject(
         dev,
@@ -946,9 +1619,130 @@ static int compat_poll(
         sensors_event_t ev =
             g_scratch[i];
 
+        /*
+         * Translate the real Xiaomi/Android step counter into the six-value
+         * event shape consumed by HealthService's Oplus StepDataPreHandler:
+         *   [0] cumulative steps, [2] state, [3] minute delta,
+         *   [4] cumulative run steps, [5] cumulative walk steps.
+         * Le/c.a() defaults state to 6 when the array is short; explicitly
+         * use that neutral state and zero minute/run/walk offsets here.
+         */
+        if (g_step_count_handle >= 0 &&
+            ev.sensor == g_step_count_handle &&
+            g_oplus_step_enabled) {
+            sensors_event_t step_ev = ev;
+            step_ev.version = sizeof(sensors_event_t);
+            step_ev.sensor = g_oplus_step_handle;
+            step_ev.type = OPLUS_STEP_COUNTER_TYPE;
+            memset(step_ev.data, 0, sizeof(step_ev.data));
+            /* TYPE_STEP_COUNTER is uint64_t, not float data[0]. */
+            step_ev.data[0] = (float)ev.u64.step_counter;
+            step_ev.data[2] = 6.0f;
+            step_ev.data[3] = 0.0f;
+            step_ev.data[4] = 0.0f;
+            step_ev.data[5] = 0.0f;
+
+            if (written < count)
+                out[written++] = step_ev;
+            else
+                queue_pending_locked(&step_ev);
+
+            ++g_step_bridge_events;
+            if (g_step_bridge_events <= 5 ||
+                (g_step_bridge_events % 100) == 0) {
+                LOGI("Oplus step bridge event raw=%" PRIu64 " emitted_float=%.0f timestamp=%" PRId64 " emitted=%u",
+                     ev.u64.step_counter, step_ev.data[0], ev.timestamp,
+                     g_step_bridge_events);
+            }
+
+            /* Do not leak an unrequested native event to SensorService. */
+            if (!g_native_step_enabled)
+                continue;
+        }
+
+        if (g_chop_enabled) {
+            int64_t chop_ts = 0;
+            if (chop_feed_event_locked(&ev, &chop_ts)) {
+                sensors_event_t chop_ev;
+                memset(&chop_ev, 0, sizeof(chop_ev));
+                chop_ev.version = sizeof(sensors_event_t);
+                chop_ev.sensor = g_chop_handle;
+                chop_ev.type = RODIN_CHOP_TYPE;
+                chop_ev.timestamp = chop_ts;
+                chop_ev.data[0] = 1.0f;
+                if (written < count) out[written++] = chop_ev;
+                else queue_pending_locked(&chop_ev);
+            }
+        }
+
         int is_als = (g_als_handle >= 0 && ev.sensor == g_als_handle);
         if (is_als) {
             /* Drop dummy/stale events from real HAL (e.g. boot-time 1.00) */
+            continue;
+        }
+
+        int is_als_factory = ((g_als_factory_handle >= 0 && ev.sensor == g_als_factory_handle) ||
+                              ev.type == XIAOMI_ALS_FACTORY_TYPE);
+        if (is_als_factory) {
+            if (g_aod_als_enabled && g_aod_als_handle >= 0) {
+                /* als_factory_str stays alive in MTK SCP during OFF/DOZE.
+                 * data[4] = raw clear, data[5] = raw IR; pixels above the top-bezel ALS
+                 * are off in AOD/OFF so leakage = 0. */
+                float c_net = ev.data[4];
+                float ir_net = ev.data[5];
+                if (c_net < 0.0f) c_net = 0.0f;
+                if (ir_net < 0.0f) ir_net = 0.0f;
+
+                float lux = 0.0f;
+                if (c_net >= 80.0f) {
+                    float ratio = ir_net / (c_net + 0.001f);
+                    float scale = 79.832f / 6400.0f;
+                    if (ratio < 4.9f) {
+                        float l1 = (c_net - 0.265f * ir_net) * scale;
+                        float l2 = (0.797f * c_net - 0.160f * ir_net) * scale;
+                        lux = (l1 > l2) ? l1 : l2;
+                    } else {
+                        lux = (c_net * 0.10f) * scale;
+                    }
+                    if (lux < 0.0f) lux = 0.0f;
+                }
+
+                int64_t now_ts = ev.timestamp;
+                float diff = fabsf(lux - g_last_aod_lux);
+                if (g_aod_first_sample_pending || g_last_aod_lux < 0.0f || diff >= 1.0f ||
+                    (diff / (g_last_aod_lux + 0.1f) >= 0.05f) ||
+                    (lux == 0.0f && g_last_aod_lux > 0.0f) ||
+                    (now_ts - g_last_aod_lux_ts >= 1000000000LL)) {
+
+                    g_aod_first_sample_pending = 0;
+                    g_last_aod_lux = lux;
+                    g_last_aod_lux_ts = now_ts;
+
+                    sensors_event_t aod_syn;
+                    memset(&aod_syn, 0, sizeof(aod_syn));
+                    aod_syn.version = sizeof(sensors_event_t);
+                    aod_syn.sensor = g_aod_als_handle;
+                    aod_syn.type = OPLUS_AOD_LIGHT_TYPE;
+                    aod_syn.timestamp = now_ts;
+                    aod_syn.data[0] = lux;
+
+                    if (written < count) {
+                        out[written++] = aod_syn;
+                    } else {
+                        queue_pending_locked(&aod_syn);
+                    }
+
+                    LOGI("synthesized AOD ALS lux=%.2f (c_raw=%.1f ir_raw=%.1f) -> handle=%d",
+                         lux, c_net, ir_net, aod_syn.sensor);
+                }
+            }
+
+            if (g_als_factory_external_enabled) {
+                if (written < count)
+                    out[written++] = ev;
+                else
+                    queue_pending_locked(&ev);
+            }
             continue;
         }
 
@@ -989,10 +1783,48 @@ static int compat_poll(
 
             if (g_als_enabled) {
                 int64_t now_ts = ev.timestamp;
-                float diff = fabsf(lux - g_last_lux);
-                if (g_last_lux < 0.0f || diff >= 1.0f || (diff / (g_last_lux + 0.1f) >= 0.05f) ||
-                    (lux == 0.0f && g_last_lux > 0.0f) ||
-                    (now_ts - g_last_lux_report_ts >= 1000000000LL)) {
+                float med_lux = als_median_push(lux);
+                float filtered_lux = med_lux;
+
+                if (g_als_ema_lux < 0.0f) {
+                    /* First sample after screen-on: respond immediately. */
+                    g_als_ema_lux = med_lux;
+                    g_als_dark_streak = 0;
+                    filtered_lux = med_lux;
+                } else {
+                    /* Reject sudden deep drops (e.g. dark status bar or brief shadow over
+                     * top-bezel ALS while backlight is high) unless sustained for >= 4 samples. */
+                    int is_steep_drop = (g_als_ema_lux >= 8.0f && med_lux < g_als_ema_lux * 0.25f);
+                    if (is_steep_drop && g_als_dark_streak < 4) {
+                        g_als_dark_streak++;
+                        filtered_lux = g_als_ema_lux;
+                    } else {
+                        if (!is_steep_drop) {
+                            g_als_dark_streak = 0;
+                        }
+                        /* Smooth asymmetric EMA: gentle darkening, responsive brightening. */
+                        float alpha = (med_lux > g_als_ema_lux) ? 0.22f : 0.10f;
+                        g_als_ema_lux = g_als_ema_lux + alpha * (med_lux - g_als_ema_lux);
+                        if (med_lux == 0.0f && g_als_ema_lux < 0.5f && g_als_dark_streak >= 4) {
+                            g_als_ema_lux = 0.0f;
+                        }
+                        filtered_lux = g_als_ema_lux;
+                    }
+                }
+
+                float diff = fabsf(filtered_lux - g_last_lux);
+                int64_t dt_ns = now_ts - g_last_lux_report_ts;
+                float min_rel = g_last_lux * 0.12f;
+                float thresh = (min_rel > 2.0f) ? min_rel : 2.0f;
+
+                if (g_last_lux < 0.0f ||
+                    (dt_ns >= 400000000LL && diff >= thresh) ||
+                    (filtered_lux == 0.0f && g_last_lux > 0.0f && g_als_dark_streak >= 4) ||
+                    (dt_ns >= 2000000000LL && diff >= 0.5f) ||
+                    (dt_ns >= 2500000000LL)) {
+
+                    g_last_lux = filtered_lux;
+                    g_last_lux_report_ts = now_ts;
 
                     sensors_event_t syn;
                     memset(&syn, 0, sizeof(syn));
@@ -1000,10 +1832,7 @@ static int compat_poll(
                     syn.sensor = g_als_handle >= 0 ? g_als_handle : 5;
                     syn.type = SENSOR_TYPE_LIGHT;
                     syn.timestamp = now_ts;
-                    syn.data[0] = lux;
-
-                    g_last_lux = lux;
-                    g_last_lux_report_ts = now_ts;
+                    syn.data[0] = filtered_lux;
 
                     if (written < count) {
                         out[written++] = syn;
@@ -1011,8 +1840,8 @@ static int compat_poll(
                         queue_pending_locked(&syn);
                     }
 
-                    LOGI("synthesized front ALS lux=%.2f (c_net=%.1f ir_net=%.1f c_raw=%.1f bl=%.0f) -> handle=%d",
-                         lux, c_net, ir_net, clear, bl, syn.sensor);
+                    LOGI("synthesized front ALS lux=%.2f (raw=%.2f med=%.2f c_net=%.1f bl=%.0f) -> handle=%d",
+                         filtered_lux, lux, med_lux, c_net, bl, syn.sensor);
                 }
             }
             continue;
@@ -1153,6 +1982,21 @@ static int compat_close(
         g_synth_enabled = 0;
         g_tilt_enabled = 0;
         g_als_enabled = 0;
+        g_chop_enabled = 0;
+        g_oplus_step_enabled = 0;
+        g_native_step_enabled = 0;
+        g_step_bridge_events = 0;
+        g_accel_external_enabled = 0;
+        g_gyro_external_enabled = 0;
+        g_chop_accel_mag = 0.0f;
+        g_chop_accel_ts = 0;
+        g_chop_gyro_armed = 1;
+        g_chop_pulse_count = 0;
+        memset(g_chop_pulses, 0, sizeof(g_chop_pulses));
+        memset(g_chop_pulse_dirs, 0, sizeof(g_chop_pulse_dirs));
+        g_chop_last_trigger_ts = 0;
+        g_chop_veto_until_ts = 0;
+            g_chop_freefall_start_ts = 0;
         g_last_lux = -1.0f;
         g_last_lux_report_ts = 0;
 

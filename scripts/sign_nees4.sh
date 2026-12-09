@@ -26,7 +26,12 @@ if len(expected)!=32 or len(der)!=44 or der[:12]!=bytes.fromhex('302a300506032b6
 print('Signing key matches verifier source; verify the installed binary with --verify-only')
 KEYCHECK
 if [ -n "${SYSTEM_BUILD_PROP:-}" ]; then
-  cp "$SYSTEM_BUILD_PROP" "$WORK/system.build.prop.live"
+  SOURCE_BUILD_PROP="$(realpath "$SYSTEM_BUILD_PROP")"
+  DEST_BUILD_PROP="$(realpath -m "$WORK/system.build.prop.live")"
+
+  if [[ "$SOURCE_BUILD_PROP" != "$DEST_BUILD_PROP" ]]; then
+    cp "$SYSTEM_BUILD_PROP" "$WORK/system.build.prop.live"
+  fi
 else
   adb exec-out 'su -M -c "cat /system/build.prop"' > "$WORK/system.build.prop.live"
 fi

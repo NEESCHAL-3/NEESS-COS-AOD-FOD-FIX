@@ -11,9 +11,7 @@ SystemUI and Settings APKs remain unchanged.
 | Pickup while the clock is hidden | Existing native hint behavior; no forced clock |
 | Double tap | Existing ColorOS DT2W preference and policy |
 
-The helper never enables the AOD master preference. When a permitted tap
-restores hidden clock content, it sets `Setting_AodSwitchEnable` and dispatches
-the native gesture. The updated AOD daemon carries that confirmed state through
+The helper never enables AOD just because a tap occurred. It restores clock content only when `rodin_aod_energy_hidden=1` proves that the daemon temporarily hid AOD for power saving; when the user's `Setting_AodSwitchEnable` is off without that marker, the tap dispatches the fingerprint hint only. The updated AOD daemon carries that confirmed state through
 DOZE entry, avoiding repeated settings subprocesses on this path. Its fresh
 power-state check still prevents delayed backlight writes while awake.
 

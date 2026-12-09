@@ -1260,25 +1260,31 @@ static binder_status_t oplusPanelOnTransact(
          * Do not trust the observed request length here.
          */
         if (feature == OPLUS_FEATURE_UDFPS_TYPE) {
-            const int32_t value =
-                OPLUS_UDFPS_TYPE_VALUE;
+            const bool validLength = requestedLength > 0 && requestedLength <= 64;
+            const size_t responseLength = validLength
+                ? static_cast<size_t>(requestedLength) : 0;
+            std::vector<int32_t> values(responseLength, 0);
+            if (!values.empty()) {
+                values[0] = OPLUS_UDFPS_TYPE_VALUE;
+            }
 
             st = panelWriteOk(out);
             if (st != STATUS_OK)
                 return st;
 
-            st = AParcel_writeInt32(out, 0);
+            st = AParcel_writeInt32(out, validLength ? 0 : -1);
             if (st != STATUS_OK)
                 return st;
 
             st = AParcel_writeInt32Array(
                 out,
-                &value,
-                1);
+                values.empty() ? nullptr : values.data(),
+                values.size());
 
             LOGI("OplusPanel GET feature=211 -> [0x410] "
-                 "requestLen=%d status=%d",
+                 "requestLen=%d replyLen=%zu status=%d",
                  requestedLength,
+                 values.size(),
                  st);
 
             return st;
@@ -2237,4 +2243,63 @@ rodinBpOnAuthFailed(
     LOGI("AUTH FAILED: waiting for the next genuine capture");
 
     return real(self);
+}
+
+#include <cerrno>
+#include <cstdarg>
+#include <sys/ioctl.h>
+
+static bool isDispFeatureFd(int fd) {
+    char linkPath[64];
+    char target[128] = {};
+    snprintf(linkPath, sizeof(linkPath), "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(linkPath, target, sizeof(target) - 1);
+    if (n <= 0) return false;
+    return strstr(target, "disp_feature") != nullptr;
+}
+
+extern "C" __attribute__((visibility("default")))
+int ioctl(int fd, int request, ...) {
+    using IoctlFn = int (*)(int, int, ...);
+    static IoctlFn realIoctl =
+        reinterpret_cast<IoctlFn>(dlsym(RTLD_NEXT, "ioctl"));
+
+    va_list ap;
+    va_start(ap, request);
+    void* arg = va_arg(ap, void*);
+    va_end(ap);
+
+    if (!realIoctl) {
+        errno = ENOSYS;
+        return -1;
+    }
+
+    if (_IOC_TYPE(request) == 'D' &&
+        _IOC_SIZE(request) == 12 &&
+        arg != nullptr &&
+        isDispFeatureFd(fd)) {
+        const auto* words = reinterpret_cast<const int32_t*>(arg);
+        const int32_t lhbmVal = words[2];
+        if (lhbmVal >= 1 && lhbmVal <= 3) {
+            char st[PROP_VALUE_MAX] = {};
+            __system_property_get("debug.tracing.screen_state", st);
+            if (st[0] != '2') {
+                int waitedMs = 0;
+                while (waitedMs < 45) {
+                    usleep(2000);
+                    waitedMs += 2;
+                    st[0] = '\0';
+                    __system_property_get("debug.tracing.screen_state", st);
+                    if (st[0] == '2') break;
+                }
+                if (st[0] == '2') {
+                    usleep(12000);
+                    waitedMs += 12;
+                }
+                LOGI("LHBM_SYNC_SAFE: val=%d waited=%dms st=%s", lhbmVal, waitedMs, st);
+            }
+        }
+    }
+
+    return realIoctl(fd, request, arg);
 }
