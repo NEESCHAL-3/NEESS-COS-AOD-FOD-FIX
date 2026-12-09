@@ -34,6 +34,8 @@ LINKER="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-c
 
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$LINKER"
 export CC_aarch64_linux_android="$LINKER"
+export CXX_aarch64_linux_android="${LINKER%-clang}-clang++"
+export AR_aarch64_linux_android="$(dirname "$LINKER")/llvm-ar"
 
 cargo build --release --target aarch64-linux-android
 
@@ -42,6 +44,12 @@ sha256sum target/aarch64-linux-android/release/nees-rodin-aodd
 ```
 
 Expected: ARM aarch64 PIE using `/system/bin/linker64`.
+
+From this repository, prefer `./scripts/build_aod.sh`, which also runs the host
+tests. Cargo builds the SystemUI hook from `fod/aod_hook/libnees_aod_hook.cpp`,
+embeds that fresh shared object, and builds the injector archive in `OUT_DIR`.
+No prebuilt `libnees_inject.a` is required. The hook links its C++ runtime
+statically so SystemUI does not need an additional `libc++_shared.so` payload.
 
 ## Signing order
 

@@ -9,6 +9,9 @@ base64 = "0.22"
 ed25519-dalek = { version = "2.1", default-features = false, features = ["std"] }
 sha2 = "0.10"
 
+[build-dependencies]
+cc = "1"
+
 [profile.release]
 opt-level = "z"
 lto = true

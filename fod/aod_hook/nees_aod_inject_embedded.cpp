@@ -1,4 +1,4 @@
-#include "embedded_hook_so.h"
+#include <embedded_hook_so.h>
 // fodinject — minimal ARM64 ptrace .so injector.
 // Injects /system/lib64/libnees_aod_hook.so into com.android.systemui by remotely
 // calling dlopen() in the target. Runs as root (Magisk). Re-injects if SystemUI

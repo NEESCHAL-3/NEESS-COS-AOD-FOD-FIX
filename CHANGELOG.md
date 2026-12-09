@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-09 - Reproducible Android AOD hook build
+
+- Compile and embed the SystemUI hook and injector during the Cargo Android
+  build instead of linking a missing local `libnees_inject.a` archive.
+- Link the embedded hook's C++ runtime statically and configure NDK C++ and
+  archive tools in the build script. Refresh the bundled AOD daemon.
+
 ## 2026-11-30 - Lock transition guard, vendor FOD properties, and `system/my_product` layout
 
 - Skip `WAKEUP_TIME` broadcasts in `request_coloros_aod_show()` (`aod/src/main.rs`) while the display is still `ON` during lock transitions to prevent clock and battery overlap in Seamless and Full-Screen AOD (`557060f`).
